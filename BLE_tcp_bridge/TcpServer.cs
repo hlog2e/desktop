@@ -129,6 +129,8 @@ namespace BLE_tcp_driver
                         if (n < dataLen) break;
                     }
 
+                    Raw("TCP 받음 0x" + ((byte)type).ToString("X2") + " [" + dataLen + "바이트] " + Hex(data)
+                        + " 보낸 곳=" + GetEndpointString(client));
                     HandlePacket(client, type, data);
                 }
             }
@@ -184,15 +186,20 @@ namespace BLE_tcp_driver
 
                 case PacketType.QueryBleStatus:
                     var status = BuildBleStatus();
-                    SendToClient(client, ProtocolHelper.BuildBleStatusPacket(status));
+                    byte[] statusPacket = ProtocolHelper.BuildBleStatusPacket(status);
+                    SendToClient(client, statusPacket);
                     Log("BLE 상태 조회에 응답했어요");
+                    Raw("TCP 보냄 0x82 연결=" + status.Connected + " 특성준비=" + status.IsTargetDevice
+                        + " 이름=" + status.DeviceName + " " + Hex(statusPacket));
                     break;
 
                 case PacketType.QueryDeviceInfo:
                     DeviceStatusInfo info;
                     lock (_statusLock) info = _deviceStatus;
-                    SendToClient(client, ProtocolHelper.BuildDeviceInfoPacket(info));
+                    byte[] infoPacket = ProtocolHelper.BuildDeviceInfoPacket(info);
+                    SendToClient(client, infoPacket);
                     Log("기기 정보 조회에 응답했어요");
+                    Raw("TCP 보냄 0x83 " + Hex(infoPacket));
                     break;
 
                 default:
@@ -207,17 +214,28 @@ namespace BLE_tcp_driver
         private BleStatusInfo BuildBleStatus()
         {
             var dev = _bleCore.CurrentDevice;
-            bool connected = dev != null &&
-                dev.ConnectionStatus == BluetoothConnectionStatus.Connected;
-
+            bool connected = false;
             string name = "";
             string mac = "";
             if (dev != null)
             {
-                name = dev.Name ?? "";
-                byte[] macBytes = BitConverter.GetBytes(dev.BluetoothAddress);
-                Array.Reverse(macBytes);
-                mac = BitConverter.ToString(macBytes, 2, 6).Replace('-', ':');
+                try
+                {
+                    connected = dev.ConnectionStatus == BluetoothConnectionStatus.Connected;
+                    name = dev.Name ?? "";
+                    byte[] macBytes = BitConverter.GetBytes(dev.BluetoothAddress);
+                    Array.Reverse(macBytes);
+                    mac = BitConverter.ToString(macBytes, 2, 6).Replace('-', ':');
+                }
+                catch (Exception ex)
+                {
+                    // 새 연결을 시작하며 이전 기기를 닫는 순간과 겹치면 여기서 예외가 나요.
+                    // 그때는 연결 안 됨으로 답하고, Studio와의 TCP 연결은 끊지 않아요.
+                    connected = false;
+                    name = "";
+                    mac = "";
+                    Log("BLE 상태를 읽는 중 기기가 닫혔어요: " + ex.GetType().Name);
+                }
             }
 
             bool isTarget = _bleCore.CurrentDataCharacteristic != null
@@ -234,34 +252,35 @@ namespace BLE_tcp_driver
         }
 
         /// <summary>
-        /// BLE通知回调 → 过滤设备状态通知, 其余广播给所有TCP客户端
+        /// BLE通知回调 → 设备状态通知也缓存一份, 然后把所有原始通知转发给所有TCP客户端.
+        /// 키보드 상태 응답(AA BB 00 … CC DD)도 0x81로 그대로 넘겨요. 예전에는 여기서 멈춰서
+        /// Studio가 상태 조회의 답을 받지 못하고(750ms 기다림) 연결이 끊겼다고 보았어요.
+        /// 상류 AhakeyAI/desktop eternal-dev의 1c309787과 같은 수정이에요.
         /// </summary>
         private void OnBleNotify(GattCharacteristic sender, byte[] data)
         {
-            // 设备状态通知: 解析并更新内存, 不广播给客户端
-            if (ProtocolHelper.IsDeviceStatusNotification(data))
+            byte[] payload = data ?? new byte[0];
+            if (ProtocolHelper.IsDeviceStatusNotification(payload))
             {
-                var newStatus = ProtocolHelper.ParseDeviceStatusFromNotification(data);
+                var newStatus = ProtocolHelper.ParseDeviceStatusFromNotification(payload);
                 lock (_statusLock) _deviceStatus = newStatus;
-                Log($"키보드 상태 업데이트: 배터리={newStatus.BatteryLevel} 신호={newStatus.SignalStrength} " +
-                    $"펌웨어={newStatus.FirmwareVersionMain}.{newStatus.FirmwareVersionSub} " +
-                    $"키보드 모드={newStatus.WorkMode} 조명={newStatus.LightMode} 스위치={newStatus.SwitchState}");
-                return;
             }
 
-            byte[] packet = ProtocolHelper.BuildPacket(PacketType.BleNotify, data);
-            BroadcastToAll(packet);
+            byte[] packet = ProtocolHelper.BuildPacket(PacketType.BleNotify, payload);
+            int sent = BroadcastToAll(packet);
+            Raw("BLE 알림 → TCP 0x81 [" + payload.Length + "바이트, 클라이언트 " + sent + "개] " + Hex(payload));
         }
 
         /// <summary>
         /// 向所有已连接的TCP客户端广播数据
         /// </summary>
-        public void BroadcastToAll(byte[] packet)
+        public int BroadcastToAll(byte[] packet)
         {
             List<TcpClient> snapshot;
             lock (_clientLock) snapshot = new List<TcpClient>(_clients);
             foreach (var c in snapshot)
                 SendToClient(c, packet);
+            return snapshot.Count;
         }
 
         private void SendToClient(TcpClient client, byte[] packet)
@@ -312,6 +331,21 @@ namespace BLE_tcp_driver
         }
 
         private void Log(string msg) => OnLog?.Invoke(msg);
+
+        /// <summary>
+        /// 바이트 그대로의 기록이에요. 상태 조회마다 생겨서 드라이버 창에는 띄우지 않고 기록 파일에만
+        /// DEBUG로 남겨요. Studio의 '연결 기록'에서 '자세히'나 '원본 데이터까지'로 두면 같이 보여요.
+        /// </summary>
+        private static void Raw(string msg) => DriverLog.LogDebug("[TCP 원본] " + msg);
+
+        /// <summary>앞의 64바이트까지만 16진수로 써요 (GIF 같은 큰 데이터가 기록을 채우지 않게).</summary>
+        internal static string Hex(byte[] data)
+        {
+            if (data == null || data.Length == 0) return "(없음)";
+            const int max = 64;
+            if (data.Length <= max) return BitConverter.ToString(data);
+            return BitConverter.ToString(data, 0, max) + " …(+" + (data.Length - max) + "바이트)";
+        }
 
         /// <summary>
         /// 获取本机局域网IP地址

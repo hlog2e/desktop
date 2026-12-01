@@ -85,10 +85,10 @@ namespace BLE_tcp_driver
             bleCore.DeviceAdded += DeviceAdded;
             bleCore.ConnectDeviceSuccess += DeviceConnected;
             bleCore.DeviceDisconnected += DeviceDisconnected;
-            bleCore.CharacteristicAdded += CharacteristicAdded;
             bleCore.ReceiveNotifyData += ReceiveNotifyData;
             //bleCore.WriteDataSuccess += WriteDataSuccess;
-            bleCore.AllCharacteristicsDiscovered += OnAllCharacteristicsDiscovered;
+            bleCore.Diagnostic += (level, message) => log(DiagnosticColor(level), message, level);
+            bleCore.ConnectionAttemptFinished += OnConnectionAttemptFinished;
             BindRichTextBoxContextMenu(rtbMsg);
 
             // 启动TCP服务器
@@ -123,10 +123,17 @@ namespace BLE_tcp_driver
 
         private void RetryTimer_Tick(object sender, EventArgs e)
         {
-            // 已连接则跳过
-            if (bleCore.CurrentDevice != null &&
+            // 已连接 (필요한 특성까지 모두 찾음) 则跳过
+            if (bleCore.HasCompleteTargetCharacteristics && bleCore.CurrentDevice != null &&
                 bleCore.CurrentDevice.ConnectionStatus == BluetoothConnectionStatus.Connected)
                 return;
+
+            // 연결 시도가 끝나기 전에 기기 찾기를 다시 시작하면 시도가 겹쳐요
+            if (bleCore.IsConnecting)
+            {
+                log(Color.Gray, $"[연결 #{bleCore.LastAttempt}] 아직 연결하는 중이라 이번에는 다시 찾지 않아요", DriverLog.Debug);
+                return;
+            }
 
             autoConnecting = false;
             devicesList = new List<DeviceInformation>();
@@ -173,14 +180,14 @@ namespace BLE_tcp_driver
                 // 自动连接: 匹配已保存的设备名称+MAC
                 if (config.HasSavedDevice && !autoConnecting)
                 {
-                    string mac = GetMacFromDeviceInfo(deviceInformation);
+                    string mac = BleCore.GetMacFromDeviceInfo(deviceInformation);
                     if (deviceInformation.Name == config.BleName &&
                         string.Equals(mac, config.BleMac, StringComparison.OrdinalIgnoreCase))
                     {
                         autoConnecting = true;
                         log(Color.Blue, "저장된 키보드를 찾았어요. 자동으로 연결해요...");
                         try { bleCore.StopBleDeviceWatcher(); } catch { }
-                        bleCore.ConnectDeviceByInfo(deviceInformation);
+                        bleCore.ConnectDeviceByInfo(deviceInformation, "자동 연결");
                     }
                 }
             }));
@@ -190,9 +197,10 @@ namespace BLE_tcp_driver
         {
             BeginInvoke(new Action(() =>
             {
-                log(Color.FromArgb(0x00ff00FF), "키보드에 연결했어요: " + bluetoothLEDevice.Name);
+                log(Color.FromArgb(0x00ff00FF), "키보드를 열었어요. 필요한 특성을 찾는 중이에요: " + bluetoothLEDevice.Name);
                 label_connected_devices.Text = "연결된 키보드: " + bluetoothLEDevice.Name;
-                retryTimer.Stop();
+                // 다시 찾기 타이머는 연결이 끝까지 성공했을 때 멈춰요. 시도가 끝나지 않고 멈춰 버리면
+                // 타이머가 30초 뒤 그 시도를 버리고 다시 연결하게 해요.
                 autoConnecting = false;
                 targetConfirmed = false;
             }));
@@ -214,83 +222,50 @@ namespace BLE_tcp_driver
             }));
         }
 
-        private void CharacteristicAdded(GattCharacteristic gattCharacteristic)
+        private static Color DiagnosticColor(string level)
         {
-            BeginInvoke(new Action(() =>
-            {
-                ushort shortId = Utilities.ConvertUuidToShortId(gattCharacteristic.Uuid);
-                log(Color.Black, "특성: 0x" + shortId.ToString("X") +
-                    ", 설명: " + gattCharacteristic.UserDescription, DriverLog.Debug);
-
-                if (shortId == 0x7341)
-                {
-                    bleCore.CurrentDataCharacteristic = gattCharacteristic;
-                    log(Color.Green, "  → 데이터 특성(0x7341) 준비됨");
-                }
-                if (shortId == 0x7343)
-                {
-                    bleCore.CurrentWriteCharacteristic = gattCharacteristic;
-                    log(Color.Green, "  → 명령 특성(0x7343) 준비됨");
-                }
-                if (shortId == 0x7344)
-                {
-                    bleCore.CurrentNotifyCharacteristic = gattCharacteristic;
-                    bleCore.EnableNotifications(gattCharacteristic);
-                    log(Color.Green, "  → 알림 특성(0x7344) 준비됨");
-                }
-
-                // 所有目标特征就绪 → 确认为目标设备, 保存配置 (仅触发一次)
-                if (!targetConfirmed
-                    && bleCore.CurrentDataCharacteristic != null
-                    && bleCore.CurrentWriteCharacteristic != null
-                    && bleCore.CurrentNotifyCharacteristic != null)
-                {
-                    targetConfirmed = true;
-                    log(Color.Blue, "키보드를 확인했어요. 모든 특성이 준비됐어요");
-                    SaveCurrentDeviceToConfig();
-
-                    // 自动向命令特征写入设备状态查询指令
-                    bleCore.WriteDataToCharacterstuc(
-                        bleCore.CurrentWriteCharacteristic,
-                        ProtocolHelper.DeviceStatusQueryCommand);
-                    log(Color.Blue, "키보드 상태 조회 명령을 보냈어요");
-
-                    if (ProtocolHelper.LastClaudeState !=  null)
-                    {
-                        bleCore.WriteDataToCharacterstuc(
-                            bleCore.CurrentWriteCharacteristic,
-                            ProtocolHelper.LastClaudeState);
-                        log(Color.Blue, "Claude 상태 설정 명령을 보냈어요");
-                    }
-                }
-            }));
+            if (level == DriverLog.Error) return Color.Red;
+            if (level == DriverLog.Warn) return Color.OrangeRed;
+            if (level == DriverLog.Debug) return Color.Gray;
+            return Color.DarkBlue;
         }
 
         /// <summary>
-        /// 所有服务的特征发现完毕后, 检查是否找齐目标UUID
+        /// 연결 시도 하나가 끝났어요. 필요한 특성을 모두 찾았으면 키보드를 저장하고,
+        /// 못 찾았으면 연결을 정리하고 잠시 뒤 다시 찾아요.
         /// </summary>
-        private void OnAllCharacteristicsDiscovered()
+        private void OnConnectionAttemptFinished(int attempt, bool complete, string detail)
         {
+            if (!IsHandleCreated || IsDisposed) return;
             BeginInvoke(new Action(() =>
             {
-                if (targetConfirmed) return; // 已确认, 无需处理
-
-                bool allFound = bleCore.CurrentDataCharacteristic != null
-                             && bleCore.CurrentWriteCharacteristic != null
-                             && bleCore.CurrentNotifyCharacteristic != null;
-
-                if (!allFound)
+                // 이 결과가 창에 오기 전에 새 시도가 시작됐으면, 그 시도를 끊지 않아요
+                if (attempt != bleCore.LastAttempt)
                 {
-                    string devName = bleCore.CurrentDevice?.Name ?? "알 수 없음";
-                    log(Color.OrangeRed, $"기기 [{devName}]에서 필요한 UUID를 모두 찾지 못해 연결을 끊어요", DriverLog.Warn);
-                    bleCore.Dispose();
-                    label_connected_devices.Text = "연결된 키보드: 없음";
+                    log(Color.Gray, $"[연결 #{attempt}] 새 시도(#{bleCore.LastAttempt})가 이미 시작돼서 이 결과는 넘겨요", DriverLog.Debug);
+                    return;
+                }
 
-                    if (config.HasSavedDevice)
-                    {
-                        log(Color.Gray, "저장된 키보드를 계속 찾아요...");
-                        retryTimer.Start();
-                    }
+                if (complete)
+                {
+                    retryTimer.Stop();
+                    if (targetConfirmed) return;
+                    targetConfirmed = true;
+                    log(Color.Blue, "키보드를 확인했어요. 모든 특성이 준비됐어요");
+                    SaveCurrentDeviceToConfig();
+                    return;
+                }
+
+                string devName = bleCore.CurrentDevice?.Name ?? config.BleName ?? "알 수 없음";
+                log(Color.OrangeRed, $"기기 [{devName}]에 연결하지 못해 연결을 끊어요: {detail}", DriverLog.Warn);
+                bleCore.Dispose();
+                label_connected_devices.Text = "연결된 키보드: 없음";
+                autoConnecting = false;
+
+                if (config.HasSavedDevice)
+                {
+                    log(Color.Gray, "저장된 키보드를 계속 찾아요...");
+                    retryTimer.Start();
                 }
             }));
         }
@@ -302,9 +277,7 @@ namespace BLE_tcp_driver
         {
             if (bleCore.CurrentDevice == null) return;
 
-            byte[] macBytes = BitConverter.GetBytes(bleCore.CurrentDevice.BluetoothAddress);
-            Array.Reverse(macBytes);
-            string mac = BitConverter.ToString(macBytes, 2, 6).Replace('-', ':');
+            string mac = BleCore.FormatMac(bleCore.CurrentDevice.BluetoothAddress);
 
             config.BleName = bleCore.CurrentDevice.Name;
             config.BleMac = mac;
@@ -314,38 +287,23 @@ namespace BLE_tcp_driver
 
         private void BtnConnect_Click(object sender, EventArgs e)
         {
-            if (DeviceSelect.SelectedIndex >= 0 && DeviceSelect.SelectedIndex < devicesList.Count)
-                bleCore.ConnectDeviceByInfo(devicesList[DeviceSelect.SelectedIndex]);
+            // 마우스로 누르면 MouseEventArgs가 오고, 버튼에 포커스가 있을 때 Enter·Space로 누르면 EventArgs.Empty가 와요.
+            // 키보드의 키가 Enter를 보내도록 설정돼 있으면 이 창이 앞에 있을 때 연결 버튼이 눌릴 수 있어서 구분해 남겨요.
+            string origin = e is MouseEventArgs ? "연결 버튼(마우스)" : "연결 버튼(키보드)";
+            if (DeviceSelect.SelectedIndex < 0 || DeviceSelect.SelectedIndex >= devicesList.Count)
+            {
+                log(Color.Gray, origin + "이 눌렸지만 선택한 기기가 없어요");
+                return;
+            }
+            DeviceInformation device = devicesList[DeviceSelect.SelectedIndex];
+            log(Color.Blue, origin + "이 눌렸어요: " + device.Name);
+            bleCore.ConnectDeviceByInfo(device, origin);
         }
 
         private void CheckBox_start_mode_CheckedChanged(object sender, EventArgs e)
         {
             config.StartMinimized = checkBox_start_mode.Checked;
             config.Save();
-        }
-
-        /// <summary>
-        /// 从DeviceInformation中提取蓝牙MAC地址
-        /// </summary>
-        private static string GetMacFromDeviceInfo(DeviceInformation devInfo)
-        {
-            try
-            {
-                if (devInfo.Properties.ContainsKey("System.Devices.Aep.DeviceAddress"))
-                {
-                    var value = devInfo.Properties["System.Devices.Aep.DeviceAddress"];
-                    if (value != null)
-                    {
-                        string addr = value.ToString().ToUpper().Replace("-", "");
-                        // 无冒号的12位hex → 插入冒号
-                        if (addr.Length == 12 && !addr.Contains(":"))
-                            addr = string.Join(":", Enumerable.Range(0, 6).Select(i => addr.Substring(i * 2, 2)));
-                        return addr;
-                    }
-                }
-            }
-            catch { }
-            return "";
         }
 
         private void BindRichTextBoxContextMenu(RichTextBox textBox)

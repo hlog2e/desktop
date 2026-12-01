@@ -49,6 +49,10 @@ jobs:
 
       - uses: microsoft/setup-msbuild@v2
 
+      - name: Test BLE driver
+        shell: pwsh
+        run: ./BLE_tcp_bridge/tests/Run-DriverTests.ps1
+
       - name: Build BLE driver
         shell: pwsh
         run: |

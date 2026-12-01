@@ -1619,3 +1619,9 @@ separate from the successful local portable checks. No firmware or device config
 - 업데이트: `-Dahakey.koreanBuild=true` 빌드는 ahakey.com 설치 파일을 받지 않고 이 포크의 GitHub 릴리스만 확인한다(`update/KoreanReleaseCheck`).
 - 패키징: `build-korean-windows.ps1`, `.github/workflows/korean-build.yml`. 앱 이름 `AhaKeyStudioKR`, 별도 업그레이드 UUID와 레지스트리 키로 공식 설치본과 섞이지 않는다.
 - 검증: macOS에서 Maven 시험(Windows 전용 PowerShell 시험 제외)과 GitHub Actions Windows 빌드. 실제 키보드 연결과 BLE 드라이버의 새 로그는 실기기에서 아직 확인하지 않았다.
+- BLE 드라이버 재연결 고침(2026-12-01, 가지 `windows-ble-reconnect-fix`). 증상: Windows에서 드라이버 창에 "기기 [AhaKey …]에서 필요한 UUID를 모두 찾지 못해 연결을 끊어요"가 약 9.5초마다 되풀이되고, Studio는 '연결 끊김 / 키보드를 기다리는 중'에 머문다.
+  - 상태 응답 전달: 위 'BLE legacy physical-status forwarding' 절은 eternal-dev의 기록이고, 이 포크의 `TcpServer.cs`에는 그 수정(1c309787)이 들어오지 않았다. 드라이버가 13바이트 상태 응답(`AA BB 00 … CC DD`)을 넘기지 않아 Studio가 상태 조회마다 750ms를 기다리다 연결이 끊겼다고 봤다. 같은 수정을 넣었다.
+  - 연결 시도는 한 번에 하나만(`ConnectionAttempts.cs`): 저장된 키보드 자동 연결과 드라이버 창의 '연결' 버튼(포커스가 있을 때 Enter로도 눌린다)이 시도를 겹쳐 시작했고, 두 시도가 서비스 수 카운터 하나를 같이 써서 한 시도가 다른 시도의 검색을 일찍 끝냈다. 이제 진행 중이면 새 요청을 건너뛰고(30초가 지나면 그 시도를 버림), 새 시도 전에 이전 기기와 GATT 서비스를 모두 닫고, 늦게 온 이전 시도의 콜백은 버린다. 특성 분류는 창(UI 스레드) 대신 검색 콜백에서 바로 한다(eternal-dev 5801b0d0의 방식). 알림 켜기의 Unreachable 재시도는 0.5초 간격 5번으로 줄였다(예전에는 쉬지 않고 끝없이 되풀이).
+  - 기록(`ble-driver-YYYY-MM-DD.log`): 시도 번호와 요청한 곳(자동 연결 / 연결 버튼 마우스 / 연결 버튼 키보드), 단계별 GATT `Status`·`ProtocolError`·개수, 서비스 0x7340 유무, 끝난 결과와 걸린 시간, 드라이버가 TCP로 받고 보낸 원본 바이트(`[TCP 원본]`, DEBUG, 파일에만, 64바이트까지). 시작 줄의 `BuildNote`로 새 드라이버인지 알 수 있다.
+  - 시험: `BLE_tcp_bridge/tests/Run-DriverTests.ps1`(상태 응답 전달 루프백 시험, 연결 시도 순서 시험). `korean-build.yml`의 Windows 작업이 드라이버 빌드 전에 돌린다.
+  - 남은 가설: 시도가 겹치지 않아도 0x7340의 특성이 빠지는지는 새 기록의 GATT `Status`·`ProtocolError`로 본다. 실기기 확인 전이다.

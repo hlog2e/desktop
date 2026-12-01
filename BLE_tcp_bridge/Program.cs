@@ -22,11 +22,25 @@ namespace BLE_tcp_driver
         static List<DeviceInformation> _deviceList = new List<DeviceInformation>();
         static DeviceWatcher watcher;
 
-        private bool asyncLock = false;
+        /// <summary>알림 켜기가 Unreachable로 끝났을 때 다시 해 보는 최대 횟수</summary>
+        private const int NotifyEnableTries = 5;
+
+        // 지금 연결 시도의 GATT 검색 상태. WinRT 콜백 스레드에서도 바뀌어서 _discoverySync로 묶어요.
+        private readonly object _discoverySync = new object();
         private int _pendingServiceCount = 0;
+        private bool _discoveryFinalized = true;
+        private readonly List<GattDeviceService> _services = new List<GattDeviceService>();
+        private GattCharacteristic _subscribedNotifyCharacteristic;
 
         /// <summary>
-        /// 当前连接的服务
+        /// 콜백이 상태를 바꿀 수 있는 연결 시도 번호예요. 연결을 정리하면 0이 되고,
+        /// 다른 번호의 콜백(늦게 온 이전 시도의 결과)은 무시해요.
+        /// </summary>
+        private int _liveAttempt;
+        private readonly ConnectionAttempts _attempts = new ConnectionAttempts();
+
+        /// <summary>
+        /// 当前连接的服务 (目标特征所在的服务)
         /// </summary>
         public GattDeviceService CurrentService { get; private set; }
 
@@ -38,17 +52,36 @@ namespace BLE_tcp_driver
         /// <summary>
         /// 写特征对象 (命令 0x7343)
         /// </summary>
-        public GattCharacteristic CurrentWriteCharacteristic { get; set; }
+        public GattCharacteristic CurrentWriteCharacteristic { get; private set; }
 
         /// <summary>
         /// 数据写特征对象 (数据 0x7341)
         /// </summary>
-        public GattCharacteristic CurrentDataCharacteristic { get; set; }
+        public GattCharacteristic CurrentDataCharacteristic { get; private set; }
 
         /// <summary>
         /// 通知特征对象 (通知 0x7344)
         /// </summary>
-        public GattCharacteristic CurrentNotifyCharacteristic { get; set; }
+        public GattCharacteristic CurrentNotifyCharacteristic { get; private set; }
+
+        public bool HasCompleteTargetCharacteristics
+        {
+            get
+            {
+                lock (_discoverySync)
+                {
+                    return CurrentDataCharacteristic != null
+                        && CurrentWriteCharacteristic != null
+                        && CurrentNotifyCharacteristic != null;
+                }
+            }
+        }
+
+        /// <summary>가장 최근 연결 시도의 번호 (끝났어도 그대로예요)</summary>
+        public int LastAttempt { get { return _attempts.Last; } }
+
+        /// <summary>연결 시도가 아직 끝나지 않았는지</summary>
+        public bool IsConnecting { get { return _attempts.IsRunning(DateTime.Now); } }
 
         /// <summary>
         /// 存储检测到的特征
@@ -80,7 +113,7 @@ namespace BLE_tcp_driver
         public delegate void DeviceAddedEvent(DeviceInformation deviceInformation);
 
         /// <summary>
-        /// 设备连接成功事件
+        /// 设备连接成功事件 (FromIdAsync 返回设备, 还没有检查 GATT)
         /// </summary>
         public event ConnectDeviceSuccessEvent ConnectDeviceSuccess;
         public delegate void ConnectDeviceSuccessEvent(BluetoothLEDevice bluetoothLEDevice);
@@ -110,9 +143,16 @@ namespace BLE_tcp_driver
         public event Action<BluetoothLEDevice> DeviceDisconnected;
 
         /// <summary>
-        /// 所有服务的特征发现完毕事件
+        /// 연결 시도가 끝났을 때 (시도 번호, 필요한 특성을 모두 찾았는지, 설명).
+        /// WinRT 스레드에서 올 수 있어서 화면은 BeginInvoke로 바꿔야 해요.
         /// </summary>
-        public event Action AllCharacteristicsDiscovered;
+        public event Action<int, bool, string> ConnectionAttemptFinished;
+
+        /// <summary>
+        /// 연결 진단 기록 (수준, 내용). 받는 쪽이 있으면 그쪽이 파일과 창에 남기고,
+        /// 없으면 파일에만 남겨요. WinRT 스레드에서 올 수 있어요.
+        /// </summary>
+        public event Action<string, string> Diagnostic;
 
         /// <summary>
         /// 当前连接的蓝牙Mac
@@ -135,6 +175,110 @@ namespace BLE_tcp_driver
         {
             CharacteristicList = new List<GattCharacteristic>();
         }
+
+        private void Diag(string level, string message)
+        {
+            var sink = Diagnostic;
+            if (sink == null)
+            {
+                DriverLog.Write(level, message);
+                return;
+            }
+            try
+            {
+                sink(level, message);
+            }
+            catch (Exception ex)
+            {
+                DriverLog.Write(level, message);
+                DriverLog.LogWarn("[연결] 진단 기록을 창에 보내지 못했어요: " + ex.Message);
+            }
+        }
+
+        private static string Tag(int attempt)
+        {
+            return attempt > 0 ? "[연결 #" + attempt + "] " : "[연결] ";
+        }
+
+        private bool IsLive(int attempt)
+        {
+            return attempt != 0 && Volatile.Read(ref _liveAttempt) == attempt;
+        }
+
+        private static ushort ShortId(Guid uuid)
+        {
+            return Utilities.ConvertUuidToShortId(uuid);
+        }
+
+        private static string FormatProtocolError(object protocolError)
+        {
+            if (protocolError == null) return "없음";
+            try { return "0x" + Convert.ToByte(protocolError).ToString("X2"); }
+            catch { return protocolError.ToString(); }
+        }
+
+        private static string ErrorDetail(Func<Exception> read)
+        {
+            try
+            {
+                Exception error = read();
+                if (error == null) return "";
+                return " 오류=0x" + error.HResult.ToString("X8") + " " + error.Message;
+            }
+            catch { return ""; }
+        }
+
+        private static string YesNo(bool value)
+        {
+            return value ? "있음" : "없음";
+        }
+
+        /// <summary>
+        /// 蓝牙地址 → "AA:BB:CC:DD:EE:FF"
+        /// </summary>
+        public static string FormatMac(ulong address)
+        {
+            byte[] bytes = BitConverter.GetBytes(address);
+            Array.Reverse(bytes);
+            return BitConverter.ToString(bytes, 2, 6).Replace('-', ':');
+        }
+
+        /// <summary>
+        /// 从DeviceInformation中提取蓝牙MAC地址
+        /// </summary>
+        public static string GetMacFromDeviceInfo(DeviceInformation devInfo)
+        {
+            try
+            {
+                if (devInfo.Properties.ContainsKey("System.Devices.Aep.DeviceAddress"))
+                {
+                    var value = devInfo.Properties["System.Devices.Aep.DeviceAddress"];
+                    if (value != null)
+                    {
+                        string addr = value.ToString().ToUpper().Replace("-", "");
+                        // 无冒号的12位hex → 插入冒号
+                        if (addr.Length == 12 && !addr.Contains(":"))
+                            addr = string.Join(":", Enumerable.Range(0, 6).Select(i => addr.Substring(i * 2, 2)));
+                        return addr;
+                    }
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        private static bool IsSameDevice(BluetoothLEDevice device, DeviceInformation info)
+        {
+            try
+            {
+                if (string.Equals(device.DeviceId, info.Id, StringComparison.OrdinalIgnoreCase)) return true;
+                string mac = GetMacFromDeviceInfo(info);
+                return mac.Length > 0
+                    && string.Equals(mac, FormatMac(device.BluetoothAddress), StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
         /// <summary>
         /// 获取发现的蓝牙设备
         /// </summary>
@@ -145,68 +289,181 @@ namespace BLE_tcp_driver
             Console.WriteLine("기기 발견: " + args.Id + " 이름: " + args.Name);
             _deviceList.Add(args);
             DeviceAdded?.Invoke(args);
-            //Console.WriteLine("Pairing:" + args.Pairing.IsPaired );
-            //if (args.Name.StartsWith("Progame.bleNameSuffix"))
-            //{
-            //    var res = BluetoothLEDevice.FromIdAsync(args.Id).Completed = (asyncInfo, asyncStatus) =>
-            //    {
-            //        if (asyncStatus == AsyncStatus.Completed)
-            //        {
-            //            Progame.ConnectDevice(asyncInfo.GetResults());
-            //            //GattCommunicationStatus a = asyncInfo.GetResults();
-            //            //Console.WriteLine("데이터 보냄: " + BitConverter.ToString(data) + " 결과: " + a);
-            //            //Progame.sendOk = 1;
-            //        }
-            //    };
-            //}
-            //this.Matching(args.Id);
         }
+
         /// <summary>
-        /// 根据设备信息连接设备
+        /// 키보드에 연결해요. 한 번에 한 시도만 하고, 시작하기 전에 이전 연결의 기기와
+        /// GATT 서비스를 모두 닫아요. 시작했으면 true, 건너뛰었으면 false예요.
         /// </summary>
-        /// <param name="sender"></param>
-        /// <param name="args"></param>
-        public void ConnectDeviceByInfo(DeviceInformation args)
+        /// <param name="args">연결할 기기</param>
+        /// <param name="origin">누가 연결을 요청했는지 (기록용)</param>
+        public bool ConnectDeviceByInfo(DeviceInformation args, string origin)
         {
-            Console.WriteLine("연결 시작: " + args.Id + " 이름: " + args.Name);
-            var res = BluetoothLEDevice.FromIdAsync(args.Id).Completed = (asyncInfo, asyncStatus) =>
+            if (args == null) return false;
+
+            BluetoothLEDevice current = CurrentDevice;
+            if (current != null && !IsConnecting && HasCompleteTargetCharacteristics && IsSameDevice(current, args))
             {
-                if (asyncStatus == AsyncStatus.Completed)
+                bool connected = false;
+                try { connected = current.ConnectionStatus == BluetoothConnectionStatus.Connected; } catch { }
+                if (connected)
                 {
-                    BluetoothLEDevice device = asyncInfo.GetResults();
-                    if (device == null)
+                    Diag(DriverLog.Info, Tag(Volatile.Read(ref _liveAttempt)) + "이미 [" + args.Name + "]에 연결돼 있어서 "
+                        + origin + " 요청은 건너뛰어요");
+                    return false;
+                }
+            }
+
+            ConnectionAttempts.Result begin = _attempts.TryBegin(origin, DateTime.Now);
+            if (begin.Decision == ConnectionAttempts.Decision.Busy)
+            {
+                Diag(DriverLog.Info, Tag(begin.Attempt) + "아직 연결하는 중이라 " + origin + " 요청은 건너뛰어요 (이 시도는 "
+                    + begin.PreviousOrigin + " 요청, " + begin.PreviousElapsedMs + "ms 지남)");
+                return false;
+            }
+            int attempt = begin.Attempt;
+            if (begin.Decision == ConnectionAttempts.Decision.RestartAfterTimeout)
+            {
+                Diag(DriverLog.Warn, Tag(begin.Previous) + (long)ConnectionAttempts.Timeout.TotalSeconds
+                    + "초 안에 끝나지 않아 이 시도를 버리고 새로 연결해요 (" + begin.PreviousElapsedMs + "ms 지남)");
+            }
+
+            ReleaseConnection("연결 #" + attempt + " 시작 전");
+            lock (_discoverySync) Volatile.Write(ref _liveAttempt, attempt);
+            Diag(DriverLog.Info, Tag(attempt) + "시작: 요청=" + origin + " 이름=" + args.Name + " Id=" + args.Id);
+
+            try
+            {
+                BluetoothLEDevice.FromIdAsync(args.Id).Completed = (asyncInfo, asyncStatus) =>
+                {
+                    BluetoothLEDevice device = null;
+                    string failure = null;
+                    try
                     {
-                        DriverLog.LogError("BluetoothLEDevice.FromIdAsync 결과가 없어요: " + args.Id);
+                        if (asyncStatus == AsyncStatus.Completed)
+                        {
+                            device = asyncInfo.GetResults();
+                            if (device == null) failure = "BluetoothLEDevice.FromIdAsync 결과가 없어요";
+                        }
+                        else
+                        {
+                            failure = "BluetoothLEDevice.FromIdAsync AsyncStatus=" + asyncStatus
+                                + ErrorDetail(() => asyncInfo.ErrorCode);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        failure = "BluetoothLEDevice.FromIdAsync 결과를 읽지 못했어요: " + ex.GetType().Name + ": " + ex.Message;
+                    }
+
+                    if (!IsLive(attempt))
+                    {
+                        if (device != null) { try { device.Dispose(); } catch { } }
+                        Diag(DriverLog.Debug, Tag(attempt) + "이미 정리한 시도라 FromIdAsync 결과를 버려요");
                         return;
                     }
-                    ConnectDevice(device);
-                }
-                else
-                {
-                    string detail = "";
-                    try { if (asyncInfo.ErrorCode != null) detail = " 오류: " + asyncInfo.ErrorCode.Message; } catch { }
-                    DriverLog.LogError("BluetoothLEDevice.FromIdAsync 상태: " + asyncStatus + detail);
-                }
-            };
+                    if (failure != null)
+                    {
+                        FinishAttempt(attempt, false, failure);
+                        return;
+                    }
+                    ConnectDevice(device, attempt);
+                };
+            }
+            catch (Exception ex)
+            {
+                FinishAttempt(attempt, false, "BluetoothLEDevice.FromIdAsync를 시작하지 못했어요: "
+                    + ex.GetType().Name + ": " + ex.Message);
+            }
+            return true;
         }
-        private void ConnectDevice(BluetoothLEDevice Device)
+
+        private void ConnectDevice(BluetoothLEDevice device, int attempt)
         {
-            // 取消订阅旧设备的事件
-            if (CurrentDevice != null)
-                CurrentDevice.ConnectionStatusChanged -= CurrentDevice_ConnectionStatusChanged;
-
-            // 重置特征引用
-            CurrentWriteCharacteristic = null;
-            CurrentDataCharacteristic = null;
-            CurrentNotifyCharacteristic = null;
-
-            CurrentDevice = Device;
-            CurrentDevice.ConnectionStatusChanged += CurrentDevice_ConnectionStatusChanged;
+            lock (_discoverySync)
+            {
+                if (!IsLive(attempt))
+                {
+                    try { device.Dispose(); } catch { }
+                    return;
+                }
+                CurrentDevice = device;
+            }
+            device.ConnectionStatusChanged += CurrentDevice_ConnectionStatusChanged;
             _lastConnectTime = DateTime.Now;
-            LogDeviceDetails(Device);
-            OpenGattSession(Device);
-            ConnectDeviceSuccess?.Invoke(Device);
-            FindService(CurrentDevice);
+            LogDeviceDetails(device, attempt);
+            OpenGattSession(device);
+            ConnectDeviceSuccess?.Invoke(device);
+            FindService(device, attempt);
+        }
+
+        /// <summary>
+        /// 연결 시도를 끝내고 알려요. 이미 끝났거나 버린 시도면 아무것도 하지 않아요.
+        /// </summary>
+        private void FinishAttempt(int attempt, bool complete, string detail)
+        {
+            long elapsedMs;
+            if (!_attempts.Finish(attempt, DateTime.Now, out elapsedMs))
+            {
+                Diag(DriverLog.Debug, Tag(attempt) + "이미 끝난 시도라 결과를 버려요: " + detail);
+                return;
+            }
+            Diag(complete ? DriverLog.Info : DriverLog.Warn,
+                Tag(attempt) + (complete ? "연결 완료" : "연결 실패") + " (" + elapsedMs + "ms): " + detail);
+            ConnectionAttemptFinished?.Invoke(attempt, complete, detail);
+        }
+
+        /// <summary>
+        /// 지금 연결의 기기, GATT 서비스, 알림 구독, 세션을 모두 닫아요.
+        /// 끝나지 않은 콜백은 이 뒤로 아무것도 바꾸지 못해요.
+        /// </summary>
+        private void ReleaseConnection(string reason)
+        {
+            BluetoothLEDevice device;
+            List<GattDeviceService> services;
+            GattCharacteristic notify;
+            int attempt;
+            lock (_discoverySync)
+            {
+                attempt = _liveAttempt;
+                Volatile.Write(ref _liveAttempt, 0);
+                device = CurrentDevice;
+                CurrentDevice = null;
+                services = new List<GattDeviceService>(_services);
+                _services.Clear();
+                notify = _subscribedNotifyCharacteristic;
+                _subscribedNotifyCharacteristic = null;
+                CurrentService = null;
+                CurrentWriteCharacteristic = null;
+                CurrentDataCharacteristic = null;
+                CurrentNotifyCharacteristic = null;
+                CharacteristicList.Clear();
+                _pendingServiceCount = 0;
+                _discoveryFinalized = true;
+            }
+
+            if (notify != null)
+            {
+                try { notify.ValueChanged -= Characteristic_ValueChanged; } catch { }
+            }
+            if (device != null)
+            {
+                try { device.ConnectionStatusChanged -= CurrentDevice_ConnectionStatusChanged; } catch { }
+            }
+            CloseGattSession();
+            foreach (GattDeviceService service in services)
+            {
+                try { service.Dispose(); } catch { }
+            }
+            if (device != null)
+            {
+                try { device.Dispose(); } catch { }
+            }
+            if (device != null || services.Count > 0)
+            {
+                Diag(DriverLog.Info, Tag(attempt) + "연결을 정리했어요 (" + reason + "): 기기 "
+                    + (device != null ? "닫음" : "없음") + ", GATT 서비스 " + services.Count + "개 닫음");
+            }
         }
 
         /// <summary>
@@ -250,16 +507,8 @@ namespace BLE_tcp_driver
         public void Dispose()
         {
             CurrentDeviceMAC = null;
-            if (CurrentDevice != null)
-                CurrentDevice.ConnectionStatusChanged -= CurrentDevice_ConnectionStatusChanged;
-            CloseGattSession();
-            CurrentService?.Dispose();
-            CurrentDevice?.Dispose();
-            CurrentDevice = null;
-            CurrentService = null;
-            CurrentWriteCharacteristic = null;
-            CurrentDataCharacteristic = null;
-            CurrentNotifyCharacteristic = null;
+            _attempts.Cancel();
+            ReleaseConnection("직접 끊기");
             Console.WriteLine("키보드 연결을 직접 끊었어요");
         }
 
@@ -352,51 +601,180 @@ namespace BLE_tcp_driver
 
         }
         /// <summary>
-        /// 获取蓝牙服务
+        /// 获取蓝牙服务. 이 시도(attempt)의 결과만 받고, 늦게 온 이전 시도의 결과는 버려요.
         /// </summary>
-        public void FindService(BluetoothLEDevice dev)
+        private void FindService(BluetoothLEDevice dev, int attempt)
         {
-            if (dev != null)
+            lock (_discoverySync)
+            {
+                if (!IsLive(attempt)) return;
+                _pendingServiceCount = 0;
+                _discoveryFinalized = false;
+                CharacteristicList.Clear();
+                CurrentService = null;
+                CurrentWriteCharacteristic = null;
+                CurrentDataCharacteristic = null;
+                CurrentNotifyCharacteristic = null;
+            }
+
+            try
             {
                 dev.GetGattServicesAsync(BluetoothCacheMode.Uncached).Completed = (asyncInfo, asyncStatus) =>
                 {
-                    if (asyncStatus == AsyncStatus.Completed)
+                    if (!IsLive(attempt))
                     {
-                        var servicesResult = asyncInfo.GetResults();
-                        var services = servicesResult.Services;
-                        Console.WriteLine("GATT 서비스 검색 결과: " + servicesResult.Status + " 개수: " + services.Count);
-                        CharacteristicList.Clear();
-
-                        for (int i = 0; i < services.Count; i++)
-                        {
-                            Console.WriteLine($"#{i:00}: {services[i].Uuid.ToString()}");
-                        }
-
-                        _pendingServiceCount = services.Count;
-                        if (_pendingServiceCount == 0)
-                        {
-                            AllCharacteristicsDiscovered?.Invoke();
-                        }
-                        else
-                        {
-                            foreach (GattDeviceService ser in services)
-                            {
-                                FindCharacteristic(ser);
-                            }
-                        }
-                        CharacteristicFinish?.Invoke(services.Count);
+                        DisposeServices(asyncInfo, asyncStatus);
+                        Diag(DriverLog.Debug, Tag(attempt) + "이미 정리한 시도라 GATT 서비스 검색 결과를 버려요");
+                        return;
                     }
-                    else
+                    if (asyncStatus != AsyncStatus.Completed)
                     {
-                        Console.WriteLine("GATT 서비스를 찾지 못했어요 (" + asyncStatus + ")");
+                        FailDiscovery(attempt, "GATT 서비스 검색 AsyncStatus=" + asyncStatus
+                            + ErrorDetail(() => asyncInfo.ErrorCode));
+                        return;
                     }
+
+                    GattDeviceServicesResult result;
+                    try
+                    {
+                        result = asyncInfo.GetResults();
+                    }
+                    catch (Exception ex)
+                    {
+                        FailDiscovery(attempt, "GATT 서비스 검색 결과를 읽지 못했어요: " + ex.GetType().Name + ": " + ex.Message);
+                        return;
+                    }
+
+                    var services = result.Services;
+                    int count = services == null ? 0 : services.Count;
+                    bool live;
+                    lock (_discoverySync)
+                    {
+                        live = IsLive(attempt);
+                        if (live && services != null) _services.AddRange(services);
+                    }
+                    if (!live)
+                    {
+                        if (services != null)
+                            foreach (GattDeviceService service in services) { try { service.Dispose(); } catch { } }
+                        return;
+                    }
+
+                    bool targetService = false;
+                    if (services != null)
+                        foreach (GattDeviceService service in services)
+                            targetService |= ShortId(service.Uuid) == 0x7340;
+                    Diag(result.Status == GattCommunicationStatus.Success ? DriverLog.Info : DriverLog.Warn,
+                        Tag(attempt) + "GATT 서비스 검색: Status=" + result.Status
+                        + " ProtocolError=" + FormatProtocolError(result.ProtocolError)
+                        + " 개수=" + count + " 서비스0x7340=" + YesNo(targetService));
+                    for (int i = 0; i < count; i++)
+                    {
+                        Diag(DriverLog.Debug, Tag(attempt) + "서비스 #" + i.ToString("00") + ": " + services[i].Uuid
+                            + " (0x" + ShortId(services[i].Uuid).ToString("X4") + ")");
+                    }
+
+                    if (result.Status != GattCommunicationStatus.Success)
+                    {
+                        FailDiscovery(attempt, "GATT 서비스 검색 Status=" + result.Status
+                            + " ProtocolError=" + FormatProtocolError(result.ProtocolError));
+                        return;
+                    }
+                    if (count == 0)
+                    {
+                        FinishDiscoveryIfReady(attempt);
+                        return;
+                    }
+                    lock (_discoverySync)
+                    {
+                        if (!IsLive(attempt)) return;
+                        _pendingServiceCount = count;
+                    }
+                    foreach (GattDeviceService service in services)
+                    {
+                        FindCharacteristic(service, attempt);
+                    }
+                    CharacteristicFinish?.Invoke(count);
                 };
             }
-            else
+            catch (Exception ex)
             {
-                Console.WriteLine("연결된 키보드가 없어요");
+                FailDiscovery(attempt, "GATT 서비스 검색을 시작하지 못했어요: " + ex.GetType().Name + ": " + ex.Message);
+            }
+        }
+
+        private static void DisposeServices(IAsyncOperation<GattDeviceServicesResult> asyncInfo, AsyncStatus asyncStatus)
+        {
+            if (asyncStatus != AsyncStatus.Completed) return;
+            try
+            {
+                var services = asyncInfo.GetResults().Services;
+                if (services == null) return;
+                foreach (GattDeviceService service in services) { try { service.Dispose(); } catch { } }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 특성 검색 하나가 끝났어요. 마지막이면 결과를 정리해요.
+        /// </summary>
+        private void ServiceDone(int attempt)
+        {
+            bool last;
+            lock (_discoverySync)
+            {
+                if (!IsLive(attempt) || _discoveryFinalized) return;
+                _pendingServiceCount--;
+                last = _pendingServiceCount <= 0;
+            }
+            if (last) FinishDiscoveryIfReady(attempt);
+        }
+
+        private void FailDiscovery(int attempt, string detail)
+        {
+            lock (_discoverySync)
+            {
+                if (!IsLive(attempt) || _discoveryFinalized) return;
+                _discoveryFinalized = true;
+                _pendingServiceCount = 0;
+            }
+            FinishAttempt(attempt, false, detail);
+        }
+
+        /// <summary>
+        /// 모든 서비스의 특성 검색이 끝났을 때 한 번만 결과를 정해요.
+        /// </summary>
+        private void FinishDiscoveryIfReady(int attempt)
+        {
+            bool dataFound;
+            bool writeFound;
+            bool notifyFound;
+            GattCharacteristic writeCharacteristic;
+            lock (_discoverySync)
+            {
+                if (!IsLive(attempt) || _discoveryFinalized || _pendingServiceCount > 0) return;
+                _discoveryFinalized = true;
+                dataFound = CurrentDataCharacteristic != null;
+                writeFound = CurrentWriteCharacteristic != null;
+                notifyFound = CurrentNotifyCharacteristic != null;
+                writeCharacteristic = CurrentWriteCharacteristic;
             }
 
+            string summary = "0x7341=" + YesNo(dataFound) + " 0x7343=" + YesNo(writeFound) + " 0x7344=" + YesNo(notifyFound);
+            if (!(dataFound && writeFound && notifyFound))
+            {
+                FinishAttempt(attempt, false, "필요한 UUID를 모두 찾지 못했어요 (" + summary + ")");
+                return;
+            }
+
+            WriteDataToCharacterstuc(writeCharacteristic, ProtocolHelper.DeviceStatusQueryCommand);
+            Diag(DriverLog.Info, Tag(attempt) + "키보드 상태 조회 명령을 보냈어요");
+            if (ProtocolHelper.LastClaudeState != null)
+            {
+                WriteDataToCharacterstuc(writeCharacteristic, ProtocolHelper.LastClaudeState);
+                Diag(DriverLog.Info, Tag(attempt) + "Claude 상태 설정 명령을 보냈어요");
+            }
+            FinishAttempt(attempt, true, "모든 특성이 준비됐어요 (" + summary + ")");
         }
 
         /// <summary>
@@ -487,30 +865,102 @@ namespace BLE_tcp_driver
         /// <summary>
         /// 获取特性
         /// </summary>
-        private void FindCharacteristic(GattDeviceService gattDeviceService)
+        private void FindCharacteristic(GattDeviceService gattDeviceService, int attempt)
         {
-            this.CurrentService = gattDeviceService;
-            this.CurrentService.GetCharacteristicsAsync(BluetoothCacheMode.Uncached).Completed = (asyncInfo, asyncStatus) =>
+            string serviceText = "서비스 0x" + ShortId(gattDeviceService.Uuid).ToString("X4");
+            try
             {
-                if (asyncStatus == AsyncStatus.Completed)
+                // 각 콜백은 자기 서비스만 써요. 예전처럼 공용 CurrentService를 차례로 덮어쓰지 않아요.
+                gattDeviceService.GetCharacteristicsAsync(BluetoothCacheMode.Uncached).Completed = (asyncInfo, asyncStatus) =>
                 {
-                    var characteristicsResult = asyncInfo.GetResults();
-                    var characteristics = characteristicsResult.Characteristics;
-                    Console.WriteLine("특성 검색 결과: 서비스 " + gattDeviceService.Uuid + " " + characteristicsResult.Status + " 개수: " + characteristics.Count);
-                    foreach (var c in characteristics)
+                    try
                     {
-                        CharacteristicList.Add(c);
-                        this.CharacteristicAdded?.Invoke(c);
+                        if (!IsLive(attempt)) return;
+                        if (asyncStatus != AsyncStatus.Completed)
+                        {
+                            Diag(DriverLog.Warn, Tag(attempt) + "특성 검색: " + serviceText + " AsyncStatus=" + asyncStatus
+                                + ErrorDetail(() => asyncInfo.ErrorCode));
+                            return;
+                        }
+                        var result = asyncInfo.GetResults();
+                        var characteristics = result.Characteristics;
+                        int count = characteristics == null ? 0 : characteristics.Count;
+                        // Unreachable·AccessDenied·ProtocolError를 빈 결과로 넘기지 않고 그대로 남겨요.
+                        Diag(result.Status == GattCommunicationStatus.Success ? DriverLog.Info : DriverLog.Warn,
+                            Tag(attempt) + "특성 검색: " + serviceText + " Status=" + result.Status
+                            + " ProtocolError=" + FormatProtocolError(result.ProtocolError) + " 개수=" + count);
+                        if (characteristics != null)
+                        {
+                            foreach (GattCharacteristic characteristic in characteristics)
+                            {
+                                RecordCharacteristic(gattDeviceService, characteristic, attempt);
+                            }
+                        }
                     }
-                }
-                else
-                {
-                    Console.WriteLine("특성을 찾지 못했어요: 서비스 " + gattDeviceService.Uuid + " (" + asyncStatus + ")");
-                }
+                    catch (Exception ex)
+                    {
+                        Diag(DriverLog.Warn, Tag(attempt) + "특성 검색 결과를 읽지 못했어요: " + serviceText + " "
+                            + ex.GetType().Name + ": " + ex.Message);
+                    }
+                    finally
+                    {
+                        ServiceDone(attempt);
+                    }
+                };
+            }
+            catch (Exception ex)
+            {
+                Diag(DriverLog.Warn, Tag(attempt) + "특성 검색을 시작하지 못했어요: " + serviceText + " "
+                    + ex.GetType().Name + ": " + ex.Message);
+                ServiceDone(attempt);
+            }
+        }
 
-                if (Interlocked.Decrement(ref _pendingServiceCount) == 0)
-                    AllCharacteristicsDiscovered?.Invoke();
-            };
+        /// <summary>
+        /// 찾은 특성을 이 시도의 결과에 바로 넣어요. 예전에는 창(UI 스레드)이 분류해서,
+        /// 분류가 끝나기 전에 "모두 찾았나" 검사가 먼저 돌 수 있었어요.
+        /// </summary>
+        private void RecordCharacteristic(GattDeviceService service, GattCharacteristic characteristic, int attempt)
+        {
+            ushort serviceId = ShortId(service.Uuid);
+            ushort shortId = ShortId(characteristic.Uuid);
+            string role = null;
+            bool enableNotifications = false;
+            lock (_discoverySync)
+            {
+                if (!IsLive(attempt) || _discoveryFinalized) return;
+                CharacteristicList.Add(characteristic);
+                switch (shortId)
+                {
+                    case 0x7341:
+                        if (CurrentDataCharacteristic == null) { CurrentDataCharacteristic = characteristic; role = "데이터"; }
+                        break;
+                    case 0x7343:
+                        if (CurrentWriteCharacteristic == null) { CurrentWriteCharacteristic = characteristic; role = "명령"; }
+                        break;
+                    case 0x7344:
+                        if (CurrentNotifyCharacteristic == null)
+                        {
+                            CurrentNotifyCharacteristic = characteristic;
+                            role = "알림";
+                            enableNotifications = true;
+                        }
+                        break;
+                }
+                if (role != null) CurrentService = service;
+            }
+
+            Diag(DriverLog.Debug, Tag(attempt) + "특성: 0x" + shortId.ToString("X4") + " (서비스 0x" + serviceId.ToString("X4")
+                + ") 속성=" + characteristic.CharacteristicProperties);
+            if (role != null)
+            {
+                Diag(DriverLog.Info, Tag(attempt) + "  → " + role + " 특성(0x" + shortId.ToString("X4") + ") 준비됨");
+            }
+            if (enableNotifications)
+            {
+                EnableNotifications(characteristic, attempt, 1);
+            }
+            CharacteristicAdded?.Invoke(characteristic);
         }
 
         /// <summary>
@@ -566,12 +1016,12 @@ namespace BLE_tcp_driver
         /// <summary>
         /// 记录连接设备的底层信息 (诊断用)
         /// </summary>
-        private void LogDeviceDetails(BluetoothLEDevice device)
+        private void LogDeviceDetails(BluetoothLEDevice device, int attempt)
         {
             try
             {
                 if (device == null) return;
-                DriverLog.LogInfo("[BLE] 연결한 기기: 이름: " + device.Name
+                DriverLog.LogInfo(Tag(attempt) + "기기를 열었어요: 이름: " + device.Name
                     + " 주소: " + FormatAddress(device)
                     + " DeviceId: " + device.DeviceId
                     + " ConnectionStatus: " + device.ConnectionStatus);
@@ -666,7 +1116,8 @@ namespace BLE_tcp_driver
                 if (_lastConnectTime.HasValue)
                     elapsed = ((long)(DateTime.Now - _lastConnectTime.Value).TotalMilliseconds) + "ms";
                 DriverLog.Write(args.Status == GattSessionStatus.Closed ? DriverLog.Warn : DriverLog.Info,
-                    "[BLE] SessionStatus 변경: " + args.Status + " Error: " + args.Error + " (연결 후 " + elapsed + ")");
+                    Tag(Volatile.Read(ref _liveAttempt)) + "SessionStatus 변경: " + args.Status + " Error: " + args.Error
+                    + " (연결 후 " + elapsed + ")");
             }
             catch { }
         }
@@ -682,7 +1133,17 @@ namespace BLE_tcp_driver
 
         private void CurrentDevice_ConnectionStatusChanged(BluetoothLEDevice sender, object args)
         {
-            BluetoothConnectionStatus status = sender.ConnectionStatus;
+            BluetoothConnectionStatus status;
+            try
+            {
+                status = sender.ConnectionStatus;
+            }
+            catch (Exception ex)
+            {
+                DriverLog.LogDebug("[연결] 닫은 기기의 ConnectionStatus 변경이라 무시해요: " + ex.GetType().Name);
+                return;
+            }
+            bool current = ReferenceEquals(sender, CurrentDevice);
             string elapsed = "알 수 없음";
             try
             {
@@ -690,8 +1151,10 @@ namespace BLE_tcp_driver
                     elapsed = ((long)(DateTime.Now - _lastConnectTime.Value).TotalMilliseconds) + "ms";
             }
             catch { }
-            DriverLog.Write(status == BluetoothConnectionStatus.Disconnected ? DriverLog.Warn : DriverLog.Info,
-                "[BLE] ConnectionStatus 변경: " + status + " (연결 후 " + elapsed + ") 주소: " + FormatAddress(sender));
+            DriverLog.Write(status == BluetoothConnectionStatus.Disconnected && current ? DriverLog.Warn : DriverLog.Info,
+                Tag(Volatile.Read(ref _liveAttempt)) + "ConnectionStatus 변경: " + status + " (연결 후 " + elapsed + ") 주소: "
+                + FormatAddress(sender) + (current ? "" : " (이전 기기라 무시해요)"));
+            if (!current) return;
 
             if (status == BluetoothConnectionStatus.Disconnected)
             {
@@ -711,33 +1174,68 @@ namespace BLE_tcp_driver
         /// <returns></returns>
         public void EnableNotifications(GattCharacteristic characteristic)
         {
-            Console.WriteLine("알림 켜기: " + CurrentDevice.Name + " 상태: " + CurrentDevice.ConnectionStatus);
-            characteristic.WriteClientCharacteristicConfigurationDescriptorAsync(CHARACTERISTIC_NOTIFICATION_TYPE).Completed = (asyncInfo, asyncStatus) =>
+            EnableNotifications(characteristic, Volatile.Read(ref _liveAttempt), 1);
+        }
+
+        /// <summary>
+        /// 알림을 켜요. 받는 함수는 한 특성에 한 번만 걸고, 첫 알림을 놓치지 않게 CCCD를 쓰기 전에 걸어요.
+        /// Unreachable이면 0.5초 뒤 다시 해 보고, 정리한 시도의 재시도는 멈춰요.
+        /// (예전에는 Unreachable이면 쉬지 않고 끝없이 다시 했고, 성공할 때마다 받는 함수를 또 걸었어요.)
+        /// </summary>
+        private void EnableNotifications(GattCharacteristic characteristic, int attempt, int tryNumber)
+        {
+            if (characteristic == null || !IsLive(attempt)) return;
+            lock (_discoverySync)
             {
-                if (asyncStatus == AsyncStatus.Completed)
+                if (!IsLive(attempt)) return;
+                if (!ReferenceEquals(_subscribedNotifyCharacteristic, characteristic))
                 {
-                    GattCommunicationStatus status = asyncInfo.GetResults();
-                    if (status == GattCommunicationStatus.Unreachable)
+                    if (_subscribedNotifyCharacteristic != null)
                     {
-                        Console.WriteLine("키보드에 닿지 않아요 (알림 켜기 결과: Unreachable)");
-                        if (CurrentNotifyCharacteristic != null && !asyncLock)
-                        {
-                            this.EnableNotifications(CurrentNotifyCharacteristic);
-                        }
+                        try { _subscribedNotifyCharacteristic.ValueChanged -= Characteristic_ValueChanged; } catch { }
+                    }
+                    characteristic.ValueChanged += Characteristic_ValueChanged;
+                    _subscribedNotifyCharacteristic = characteristic;
+                }
+            }
+
+            try
+            {
+                characteristic.WriteClientCharacteristicConfigurationDescriptorAsync(CHARACTERISTIC_NOTIFICATION_TYPE).Completed = (asyncInfo, asyncStatus) =>
+                {
+                    if (!IsLive(attempt)) return;
+                    if (asyncStatus != AsyncStatus.Completed)
+                    {
+                        Diag(DriverLog.Warn, Tag(attempt) + "알림 켜기 AsyncStatus=" + asyncStatus
+                            + ErrorDetail(() => asyncInfo.ErrorCode) + " (" + tryNumber + "번째)");
                         return;
                     }
-                    else
+                    GattCommunicationStatus status;
+                    try
                     {
-                        CurrentNotifyCharacteristic.ValueChanged += Characteristic_ValueChanged;
+                        status = asyncInfo.GetResults();
                     }
-                    asyncLock = false;
-                    Console.WriteLine("알림 켜기 결과: " + status);
-                }
-                else
-                {
-                    Console.WriteLine("알림을 켜지 못했어요 (" + asyncStatus + ")");
-                }
-            };
+                    catch (Exception ex)
+                    {
+                        Diag(DriverLog.Warn, Tag(attempt) + "알림 켜기 결과를 읽지 못했어요: " + ex.GetType().Name + ": " + ex.Message);
+                        return;
+                    }
+                    if (status == GattCommunicationStatus.Success)
+                    {
+                        Diag(DriverLog.Info, Tag(attempt) + "알림 켜기 결과: Success (" + tryNumber + "번째)");
+                        return;
+                    }
+                    Diag(DriverLog.Warn, Tag(attempt) + "알림 켜기 결과: " + status + " (" + tryNumber + "번째)");
+                    if (status == GattCommunicationStatus.Unreachable && tryNumber < NotifyEnableTries)
+                    {
+                        Task.Delay(500).ContinueWith(_ => EnableNotifications(characteristic, attempt, tryNumber + 1));
+                    }
+                };
+            }
+            catch (Exception ex)
+            {
+                Diag(DriverLog.Warn, Tag(attempt) + "알림 켜기를 시작하지 못했어요: " + ex.GetType().Name + ": " + ex.Message);
+            }
         }
 
         /// <summary>
@@ -792,11 +1290,16 @@ namespace BLE_tcp_driver
         /// <summary>
         /// 应用程序的主入口点。
         /// </summary>
+        /// <summary>
+        /// 기록 파일에서 어느 빌드인지 알아보는 표시예요. 드라이버의 연결 방식을 바꿀 때 함께 바꿔요.
+        /// </summary>
+        internal const string BuildNote = "2026-12-01 연결 시도 정리";
+
         [STAThread]
         static void Main()
         {
             DriverLog.RedirectConsole();
-            DriverLog.LogInfo("BLE 드라이버 시작");
+            DriverLog.LogInfo("BLE 드라이버 시작 (" + BuildNote + ")");
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new Form1());
