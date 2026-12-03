@@ -28,9 +28,21 @@ class ReleaseArtifactContentsTest {
         "com/example/ahakey/service/UsbHidTransport.class",
         "com/example/ahakey/service/GifUploadRules.class",
         "com/example/ahakey/service/LightOperationCoordinator.class",
-        "com/example/ahakey/service/BleBridgeProcessOwner.class",
         "com/example/ahakey/service/ScreenAnimationAssetStore.class",
-        "com/example/ahakey/service/BleDriverLocator.class",
+        "com/example/ahakey/ble/BleLink.class",
+        "com/example/ahakey/ble/NativeBleLink.class",
+        "com/example/ahakey/ble/NativeBleApi.class",
+        "com/example/ahakey/ble/JnaNativeBleApi.class",
+        "com/example/ahakey/ble/KeyboardPicker.class",
+        "com/example/ahakey/ble/KeyboardCandidate.class",
+        "com/example/ahakey/ble/SavedKeyboard.class",
+        "com/example/ahakey/ble/SavedKeyboardStore.class",
+        "com/example/ahakey/ble/ConnectionProblem.class",
+        "com/example/ahakey/ble/ConnectionProblemPolicy.class",
+        "com/example/ahakey/ble/ProblemCode.class",
+        "com/example/ahakey/ble/BleWriteException.class",
+        "com/example/ahakey/ble/UnavailableBleLink.class",
+        "com/example/ahakey/ble/LegacyDriverCheck.class",
         "com/example/ahakey/app/ApplicationLifecycle.class",
         "com/example/ahakey/SingleInstanceChecker.class",
         "com/example/ahakey/firmware/IntelHexValidator.class",
@@ -105,11 +117,59 @@ class ReleaseArtifactContentsTest {
     }
 
     @Test
+    void verifierRejectsArtifactWithRemovedDriverClass() throws Exception {
+        List<String> entries = new java.util.ArrayList<>(REQUIRED);
+        entries.add("com/example/ahakey/service/BleBridgeProcessOwner.class");
+        Result result = verify(jar("stale-driver.jar", entries));
+        assertFalse(result.success());
+        assertTrue(result.output().contains("BleBridgeProcessOwner.class"), result.output());
+    }
+
+    @Test
+    void releaseInputRequiresNativeBluetoothModuleAndNoOldDriver() throws Exception {
+        Path jar = jar("native-ble.jar", REQUIRED);
+        Path input = releaseInput("native-input");
+        Result complete = verify(jar, "-ReleaseInputDir", input.toString());
+        assertTrue(complete.success(), complete.output());
+        assertTrue(complete.output().contains("NATIVE_BLE_PACKAGED=OK"), complete.output());
+
+        Files.createDirectories(input.resolve("ble-driver"));
+        Files.writeString(input.resolve("ble-driver/BLE_tcp_driver.exe"), "driver");
+        Result withDriver = verify(jar, "-ReleaseInputDir", input.toString());
+        assertFalse(withDriver.success());
+        assertTrue(withDriver.output().contains("old BLE driver"), withDriver.output());
+
+        Path missing = temporary.resolve("missing-dll");
+        Files.createDirectories(missing.resolve("lib"));
+        Files.writeString(missing.resolve("lib/sherpa-onnx-java-api-1.13.3.jar"), "api");
+        Result withoutDll = verify(jar, "-ReleaseInputDir", missing.toString());
+        assertFalse(withoutDll.success());
+        assertTrue(withoutDll.output().contains("native Bluetooth module"), withoutDll.output());
+
+        Path notPe = releaseInput("not-pe");
+        Files.writeString(notPe.resolve("native/win-x64/ahakey_ble.dll"), "dll");
+        Result wrongFile = verify(jar, "-ReleaseInputDir", notPe.toString());
+        assertFalse(wrongFile.success());
+        assertTrue(wrongFile.output().contains("64-bit Windows DLL"), wrongFile.output());
+    }
+
+    @Test
+    void appImageRequiresDllUnderApp() throws Exception {
+        Path jar = jar("app-image.jar", REQUIRED);
+        Path image = temporary.resolve("image");
+        Files.createDirectories(image.resolve("app"));
+        Result missing = verify(jar, "-AppImageDir", image.toString());
+        assertFalse(missing.success());
+        assertTrue(missing.output().contains("native Bluetooth module"), missing.output());
+        writeDll(image.resolve("app/native/win-x64/ahakey_ble.dll"));
+        Result complete = verify(jar, "-AppImageDir", image.toString());
+        assertTrue(complete.success(), complete.output());
+    }
+
+    @Test
     void optionalWchIspIsRequiredOnlyWhenRequested() throws Exception {
         Path jar = jar("optional-wchisp.jar", REQUIRED);
-        Path input = temporary.resolve("input");
-        Files.createDirectories(input.resolve("lib"));
-        Files.writeString(input.resolve("lib/sherpa-onnx-java-api-1.13.3.jar"), "api");
+        Path input = releaseInput("input");
         Result withoutVendor = verify(jar, "-ReleaseInputDir", input.toString());
         assertTrue(withoutVendor.success(), withoutVendor.output());
         Result missingRequired = verify(jar, "-ReleaseInputDir", input.toString(), "-RequireWchIsp");
@@ -120,6 +180,29 @@ class ReleaseArtifactContentsTest {
         Files.writeString(database, "database");
         Result supplied = verify(jar, "-ReleaseInputDir", input.toString(), "-RequireWchIsp");
         assertTrue(supplied.success(), supplied.output());
+    }
+
+    /** A release input with the Sherpa API JAR and a stand-in x64 ahakey_ble.dll. */
+    private Path releaseInput(String name) throws Exception {
+        Path input = temporary.resolve(name);
+        Files.createDirectories(input.resolve("lib"));
+        Files.writeString(input.resolve("lib/sherpa-onnx-java-api-1.13.3.jar"), "api");
+        writeDll(input.resolve("native/win-x64/ahakey_ble.dll"));
+        return input;
+    }
+
+    /** Smallest file the gate accepts as a 64-bit PE: MZ, e_lfanew, "PE\0\0", machine 0x8664. */
+    private static void writeDll(Path path) throws Exception {
+        byte[] bytes = new byte[0x48];
+        bytes[0] = 'M';
+        bytes[1] = 'Z';
+        bytes[0x3C] = 0x40;
+        bytes[0x40] = 'P';
+        bytes[0x41] = 'E';
+        bytes[0x44] = 0x64;
+        bytes[0x45] = (byte) 0x86;
+        Files.createDirectories(path.getParent());
+        Files.write(path, bytes);
     }
 
     private Path jar(String name, List<String> entries) throws Exception {

@@ -38,6 +38,33 @@ foreach ($entry in @(
     }
 }
 
+foreach ($entry in @(
+    "com/example/ahakey/ble/NativeBleLink.class",
+    "com/example/ahakey/ble/JnaNativeBleApi.class",
+    "native\win-x64\ahakey_ble.dll",
+    "app\native\win-x64\ahakey_ble.dll"
+)) {
+    if ($artifactTest -notmatch [regex]::Escape($entry)) {
+        throw "Release artifact gate is missing: $entry"
+    }
+}
+
+# Bluetooth ships as the in-process ahakey_ble.dll. No packaging script may
+# build, stage or check the old C# BLE_tcp_driver.exe again.
+foreach ($name in @(
+    "build-korean-windows.ps1",
+    "build-local-windows.ps1",
+    "build-release-installer.ps1"
+)) {
+    $text = Get-Content -LiteralPath (Join-Path $ProjectDir $name) -Raw
+    if ($text -notmatch [regex]::Escape("native\ahakey-ble\target\release\ahakey_ble.dll")) {
+        throw "$name must package the native Bluetooth module ahakey_ble.dll."
+    }
+    if ($text -match "Test-BleDriverPackaging|BLE_tcp_bridge\\bin|ble-driver\\") {
+        throw "$name must not build or package the old BLE driver."
+    }
+}
+
 $wix = Get-Content -LiteralPath (Join-Path $ProjectDir "packaging\windows\main.wxs") -Raw
 foreach ($marker in @(
     "8842DBEF-62F7-49AC-AF0F-9447198265F3",

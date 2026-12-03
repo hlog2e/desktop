@@ -10,7 +10,7 @@ AhaKey-X1(Vibecoding Keyboard)을 설정하는 프로그램 [AhaKey Studio](http
 | Windows 10/11 (64비트) | [포터블 (.zip)](https://github.com/hlog2e/desktop/releases/latest/download/AhaKey-Studio-Korean-Windows-Portable.zip) | 설치 없이 압축을 풀고 `AhaKeyStudioKR.exe`를 실행해요 |
 | macOS 13 이상 | [맥 앱 (.dmg)](https://github.com/hlog2e/desktop/releases/latest/download/AhaKey-Studio-macOS.dmg) | 맥 시스템 언어가 한국어면 한국어로 열려요. 오른쪽 위 언어 메뉴에서 바꿀 수 있어요 |
 
-모든 버전은 [릴리스 페이지](https://github.com/hlog2e/desktop/releases)에 있어요. Java와 BLE 드라이버가 함께 들어 있어서 따로 설치할 것은 없어요.
+모든 버전은 [릴리스 페이지](https://github.com/hlog2e/desktop/releases)에 있어요. Java와 블루투스 연결 모듈이 함께 들어 있어서 따로 설치할 것은 없어요.
 
 ## Windows에서 쓰는 법
 
@@ -18,7 +18,8 @@ AhaKey-X1(Vibecoding Keyboard)을 설정하는 프로그램 [AhaKey Studio](http
 2. AhaKey Studio를 열어요. 처음부터 한국어로 열려요. 다른 언어는 **더 보기 → 언어 / Language**에서 바꿀 수 있어요.
 3. 키보드를 연결해요.
    - **USB 케이블**: 꽂으면 바로 연결돼요.
-   - **블루투스**: Windows 설정 → Bluetooth 및 장치에서 키보드를 먼저 페어링해요. 그다음 앱 위쪽의 **BLE 드라이버** 칸을 눌러 BLE 드라이버 창을 열고, 목록에서 키보드를 선택해 연결해요. 한 번 연결하면 다음부터는 저절로 연결돼요. BLE 드라이버 칸을 5초 동안 누르고 있으면 드라이버가 꺼져요.
+   - **블루투스**: Windows 설정 → Bluetooth 및 장치에서 키보드를 먼저 페어링해요. 그다음 앱을 열면 앱이 키보드를 찾아 연결해요. 키보드가 여러 대 보이면 연결할 키보드를 선택하는 창이 떠요. 연결이 안 되면 이유와 해결 방법을 알려 주는 창이 떠요.
+   - 예전 버전에서 쓰던 BLE 드라이버 창은 이제 필요 없어요. 예전 드라이버가 아직 켜져 있으면 키보드 연결을 붙잡고 있어서, 앱이 드라이버를 끌지 물어봐요.
 4. 키 설정, 조명, OLED 화면, 승인 스위치를 바꾼 뒤 **설정 저장**을 눌러 키보드에 저장해요.
 
 ### 연결이 자꾸 끊길 때
@@ -26,7 +27,7 @@ AhaKey-X1(Vibecoding Keyboard)을 설정하는 프로그램 [AhaKey Studio](http
 **더 보기 → 연결 기록**을 열면 연결과 관련된 일이 시간순으로 보여요.
 
 - **보기**를 `원본 데이터까지`로 바꾸면 키보드와 주고받은 데이터(16진수)까지 나와요. 줄을 선택하면 아래에 자세한 내용이 보여요.
-- `앱`, `BLE 드라이버`, `주고받은 데이터`로 출처를 고르고, 검색창에 `끊`, `0x9F`처럼 넣어 찾을 수 있어요.
+- `앱`, `블루투스`, `주고받은 데이터`로 출처를 고르고, 검색창에 `끊`, `0x9F`처럼 넣어 찾을 수 있어요.
 - 기록은 날짜별 파일로도 남아요(`%LOCALAPPDATA%\AhaKeyStudio\logs`). **기록 폴더 열기**로 지난 기록을 볼 수 있고, **파일로 저장**으로 보이는 기록만 따로 저장할 수 있어요.
 
 ## macOS에서 여는 법
@@ -37,8 +38,9 @@ DMG를 열어 AhaKey Studio를 응용 프로그램 폴더로 끌어 놓아요. A
 
 ## 원본과 다른 점
 
-- Windows 앱의 화면, 알림, 오류 문구, 설치 프로그램, BLE 드라이버 창이 한국어예요. 글꼴은 맑은 고딕을 써요.
-- 연결 기록 창과 BLE 드라이버의 기록 파일을 더했어요.
+- Windows 앱의 화면, 알림, 오류 문구, 설치 프로그램이 한국어예요. 글꼴은 맑은 고딕을 써요.
+- 연결 기록 창을 더했어요.
+- 블루투스 연결을 별도 BLE 드라이버 없이 앱 안에서 해요. 키보드 주소가 바뀌어도 이름으로 다시 찾고, 연결이 안 되는 이유를 창으로 알려 줘요.
 - 업데이트 확인은 이 저장소의 릴리스를 봐요. 공식 영어판으로 자동 업데이트해서 한국어판이 덮어써지는 일은 없어요.
 - 공식 앱과 따로 설치돼요(`AhaKeyStudioKR` 폴더). 둘을 함께 켜면 키보드 연결이 서로 부딪칠 수 있으니 하나만 켜 두세요.
 
@@ -51,11 +53,12 @@ DMG를 열어 AhaKey Studio를 응용 프로그램 폴더로 끌어 놓아요. A
 
 ## 직접 빌드하기
 
-GitHub Actions(`.github/workflows/korean-build.yml`)가 `ko-v<버전>` 태그를 올릴 때마다 Windows 설치 파일, 포터블, 맥 앱을 만들어 릴리스에 올려요. 직접 빌드하려면 Windows에서 JavaFX가 들어 있는 JDK 17(Liberica Full), Maven, Visual Studio Build Tools, WiX 3이 필요해요.
+GitHub Actions(`.github/workflows/korean-build.yml`)가 `ko-v<버전>` 태그를 올릴 때마다 Windows 설치 파일, 포터블, 맥 앱을 만들어 릴리스에 올려요. 직접 빌드하려면 Windows에서 JavaFX가 들어 있는 JDK 17(Liberica Full), Maven, Rust(stable, MSVC), Visual Studio Build Tools, WiX 3이 필요해요.
 
 ```powershell
-msbuild BLE_tcp_bridge\BLE_tcp_driver.csproj /restore /p:Configuration=Release
-cd ahakeyconfig-win-java
+cd ahakeyconfig-win-java\native\ahakey-ble
+cargo build --release --locked
+cd ..\..
 mvn clean package
 .\build-korean-windows.ps1 -JdkHome $env:JAVA_HOME -WixBin "C:\Program Files (x86)\WiX Toolset v3.14\bin"
 ```

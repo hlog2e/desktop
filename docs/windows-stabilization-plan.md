@@ -3,7 +3,7 @@
 > 唯一权威事实源：`desktop/docs/windows-stabilization-plan.md`。适用范围是
 > `desktop/ahakeyconfig-win-java` 及其 Windows 发布脚本；固件仓库只读，不在本轮修改。
 >
-> 最后更新：2026-10-24。状态必须区分代码完成、自动测试完成、软件手工验证和真机验证。
+> 最后更新：2026-12-03。状态必须区分代码完成、自动测试完成、软件手工验证和真机验证。
 >
 > 解释顺序：第 0～6 节记录当前工程事实和仍需修复的边界；第 7 节之后是按时间追加的
 > 交付与决策历史。历史章节保留用于追溯，但如果与第 0～6 节或更晚的明确 supersedes
@@ -17,6 +17,7 @@
 `931ebefd4b6fec4ee6578dfd7ebc0fcc93951c73`、应用版本 `1.0.0`，与 Windows 开发线明显
 分叉；Windows 稳定化、验收和修复不得误用 `main` 作为比较基线。当前 Windows 应用版本为
 `1.5.4`。
+（한국어 포크는 2026-12-03부터 `1.6.0`이에요. 문서 끝 '네이티브 블루투스 모듈' 절을 보세요.）
 
 受 Git 管理的生产源码、资源、测试和脚本的修改均通过独立提交保留历史；工作树中的未跟踪
 review、patch、report 和 artifacts 是审计/交付材料，不等于生产代码差异，本轮仍不纳入
@@ -117,6 +118,8 @@ fail closed。`DEVICE_INFO_RESP` 和 `BLE_STATUS_RESP` 只能更新连接/UI 诊
 普通轮询、Hook 审批和 Kimi 9000 兼容桥共享 `BleManager` 的公平物理事务协调器；
 审批在轮询之后发送自己的查询，不能复用轮询结果。Java Kimi bridge 只在 USB 且
 没有 BLE TCP bridge 占用 9000 时启动。
+
+> → 아래 '네이티브 블루투스 모듈' 절이 대신해요. 이제 USB와 블루투스 모두 Studio가 9000을 맡아요(2026-12-03).
 
 ## 2. 固件/协议合同
 
@@ -292,6 +295,7 @@ Windows 安装器继续使用稳定 UpgradeCode `8842DBEF-62F7-49AC-AF0F-9447198
   均由 Windows 返回，当前状态仍标为“Fixed in Code / Pending Hardware Regression”。
 * BLE bridge 生命周期已在 `b478ebd` 收口：稳定窗口标题、single-instance/adopt、
   精确 executable-path owner；Studio 退出不再按进程名全局终止。Windows 手工验证待执行。
+  → 아래 '네이티브 블루투스 모듈' 절이 대신해요. 드라이버 프로세스를 더는 쓰지 않아요(2026-12-03).
 * HV-002 WCHISP 已在 `a05914b` 使用仓库内固定哈希的 3.6.1 五槽脱敏 baseline，按已知
   layout 只 patch CH582 槽；发布阶段拒绝 `.excluded` 和开发者绝对路径。代码/自动测试完成，
   WCHISP ISP 检测和真实烧录待真机验证。
@@ -363,6 +367,7 @@ layout 均未修改。
   `BLE_DRIVER_PACKAGED` 和 canonical path 门禁。窗口启动/置前/精确进程 ownership
   仍由 `BleBridgeProcessOwner` 管理；启动后在后台对 TCP 9000 做 5 秒有界就绪探测，
   端口未就绪会精确停止当前 owner 并向 UI 报告失败。
+  → 드라이버 배치와 수명 관리 부분은 아래 '네이티브 블루투스 모듈' 절이 대신해요(2026-12-03).
 * SW-002：新增 `wchisp-runtime.json` 运行时合同，固定 3.6.1 tool/DLL/config contract、
   CH57x/CH59x、CH582 和配置 layout fingerprint；缺少组件、混合版本或未知配置均
   fail closed。`-u get` 的 exit 100 现在区分“Windows 已枚举 WCH ISP 但 UID 读取失败”
@@ -1570,6 +1575,7 @@ No configuration was written to the keyboard.
   关闭云端整理，模型保留。下载、就绪、运行和失败状态显示在开关第二行。
 - **BLE 驱动入口移到连接状态块。** 顶栏不再有“BLE驱动”按钮。点击第一个状态块（已连接/未连接）打开或置前
   `BLE_tcp_driver.exe`，长按 5 秒停止当前精确路径的自有/接管实例，行为与原按钮相同（`setupBleButtonLongPress`）。
+  → 아래 '네이티브 블루투스 모듈' 절이 대신해요. 연결 상태 칸으로 드라이버를 열고 끄는 동작은 없어졌어요(2026-12-03).
 - **左侧状态块加彩色圆点。** 与右侧状态一致，每块标题前有圆点：连接（绿 已连接 / 橙 扫描中 / 红 未连接）、
   电量（绿 USB 或 >50% / 橙 21–50% / 红 ≤20% / 灰 未连接或读取中）、拨杆（薄荷 自动批准 / 靛蓝 手动 / 灰 未连接）。
 - **编辑配置 / 保存配置按钮移到编辑区。** 顶栏不再有该按钮，只保留“键盘控制中 / 配置编辑中”状态。按钮在右侧
@@ -1616,12 +1622,83 @@ separate from the successful local portable checks. No firmware or device config
 
 - 언어: `ko` 추가. `messages_ko.properties`(키 문구), `legacy_ko.properties`(중국어 원문 → 한국어, `localize()`와 연결 기록 창의 로그 문장), 맑은 고딕(`KoreanFontSupport`, `style_ko.css`). `KoreanCatalogTest`가 번역이 빠진 `localize()` 문구를 막는다. 도구: `tools/i18n/ko_catalog.py`.
 - 연결 기록: `diagnostics/ConnectionLog`가 앱 로그(logback), USB/BLE로 주고받은 프레임, BLE 드라이버 로그를 모아 `더 보기 → 연결 기록` 창(`view/ConnectionLogWindow`)에 보여 주고 `%LOCALAPPDATA%\AhaKeyStudio\logs\connection-YYYY-MM-DD.log`에 남긴다. BLE 드라이버는 `ble-driver-YYYY-MM-DD.log`를 같은 폴더에 쓴다(`DriverLog.cs`).
+  → 드라이버 로그 부분은 아래 '네이티브 블루투스 모듈' 절이 대신해요. 블루투스 기록은 이제 DLL이 보내는 이벤트로 연결 기록에 바로 남아요.
 - 업데이트: `-Dahakey.koreanBuild=true` 빌드는 ahakey.com 설치 파일을 받지 않고 이 포크의 GitHub 릴리스만 확인한다(`update/KoreanReleaseCheck`).
 - 패키징: `build-korean-windows.ps1`, `.github/workflows/korean-build.yml`. 앱 이름 `AhaKeyStudioKR`, 별도 업그레이드 UUID와 레지스트리 키로 공식 설치본과 섞이지 않는다.
 - 검증: macOS에서 Maven 시험(Windows 전용 PowerShell 시험 제외)과 GitHub Actions Windows 빌드. 실제 키보드 연결과 BLE 드라이버의 새 로그는 실기기에서 아직 확인하지 않았다.
-- BLE 드라이버 재연결 고침(2026-12-01, 가지 `windows-ble-reconnect-fix`). 증상: Windows에서 드라이버 창에 "기기 [AhaKey …]에서 필요한 UUID를 모두 찾지 못해 연결을 끊어요"가 약 9.5초마다 되풀이되고, Studio는 '연결 끊김 / 키보드를 기다리는 중'에 머문다.
+- BLE 드라이버 재연결 고침(2026-12-01, 가지 `windows-ble-reconnect-fix`). → 아래 '네이티브 블루투스 모듈' 절이 대신해요. 드라이버를 더는 빌드하거나 패키징하지 않아요. 증상: Windows에서 드라이버 창에 "기기 [AhaKey …]에서 필요한 UUID를 모두 찾지 못해 연결을 끊어요"가 약 9.5초마다 되풀이되고, Studio는 '연결 끊김 / 키보드를 기다리는 중'에 머문다.
   - 상태 응답 전달: 위 'BLE legacy physical-status forwarding' 절은 eternal-dev의 기록이고, 이 포크의 `TcpServer.cs`에는 그 수정(1c309787)이 들어오지 않았다. 드라이버가 13바이트 상태 응답(`AA BB 00 … CC DD`)을 넘기지 않아 Studio가 상태 조회마다 750ms를 기다리다 연결이 끊겼다고 봤다. 같은 수정을 넣었다.
   - 연결 시도는 한 번에 하나만(`ConnectionAttempts.cs`): 저장된 키보드 자동 연결과 드라이버 창의 '연결' 버튼(포커스가 있을 때 Enter로도 눌린다)이 시도를 겹쳐 시작했고, 두 시도가 서비스 수 카운터 하나를 같이 써서 한 시도가 다른 시도의 검색을 일찍 끝냈다. 이제 진행 중이면 새 요청을 건너뛰고(30초가 지나면 그 시도를 버림), 새 시도 전에 이전 기기와 GATT 서비스를 모두 닫고, 늦게 온 이전 시도의 콜백은 버린다. 특성 분류는 창(UI 스레드) 대신 검색 콜백에서 바로 한다(eternal-dev 5801b0d0의 방식). 알림 켜기의 Unreachable 재시도는 0.5초 간격 5번으로 줄였다(예전에는 쉬지 않고 끝없이 되풀이).
   - 기록(`ble-driver-YYYY-MM-DD.log`): 시도 번호와 요청한 곳(자동 연결 / 연결 버튼 마우스 / 연결 버튼 키보드), 단계별 GATT `Status`·`ProtocolError`·개수, 서비스 0x7340 유무, 끝난 결과와 걸린 시간, 드라이버가 TCP로 받고 보낸 원본 바이트(`[TCP 원본]`, DEBUG, 파일에만, 64바이트까지). 시작 줄의 `BuildNote`로 새 드라이버인지 알 수 있다.
   - 시험: `BLE_tcp_bridge/tests/Run-DriverTests.ps1`(상태 응답 전달 루프백 시험, 연결 시도 순서 시험). `korean-build.yml`의 Windows 작업이 드라이버 빌드 전에 돌린다.
   - 남은 가설: 시도가 겹치지 않아도 0x7340의 특성이 빠지는지는 새 기록의 GATT `Status`·`ProtocolError`로 본다. 실기기 확인 전이다.
+
+### 네이티브 블루투스 모듈 (2026-12-03, 가지 `windows-native-ble`)
+
+Windows 앱이 C# 드라이버(`BLE_tcp_driver.exe`)와 TCP 9000을 거치지 않고, 앱 안에서 바로 블루투스로 키보드에 연결해요. 이 절은 아래 기록을 대신해요. 예전 기록은 지우지 않고 그 자리에 이 절을 가리키는 표시만 남겼어요.
+
+- 제1절의 "Java Kimi bridge는 USB이고 BLE TCP bridge가 9000을 쓰지 않을 때만 켠다" 규칙
+- BLE 드라이버 수명 관리 기록: `b478ebd`(창 제목, single-instance, 실행 경로 기준 종료), SW-001(`app/ble-driver` 배치, `BleBridgeProcessOwner`, 9000 준비 확인), 제45절(연결 상태 칸으로 드라이버 열기, 5초 길게 눌러 끄기)
+- 이 포크의 연결 기록 항목 중 드라이버 로그 부분과 'BLE 드라이버 재연결 고침'(2026-12-01)
+
+**구조**
+
+- Studio(`ble.NativeBleLink`) → JNA(`ble.JnaNativeBleApi`) → `ahakey_ble.dll`(Rust, `ahakeyconfig-win-java/native/ahakey-ble`) → Windows WinRT 블루투스 API. 드라이버 프로세스와 TCP 연결이 없어요.
+- 키보드 프로토콜(상태 프레임, ACK, 승인)은 그대로 `BleManager`가 맡고, `BleLink`는 키보드 찾기, 연결, 쓰기, 알림 전달만 해요.
+- 설치본과 포터블에서 DLL은 `app\native\win-x64\ahakey_ble.dll`에 있어요. 개발 중에는 `-Dahakey.ble.native.path`, `AHAKEY_BLE_NATIVE_PATH`, `native/ahakey-ble/target/release` 순서로도 찾아요. 불러오지 못하면 `NATIVE_UNAVAILABLE`로 알려요.
+- `BLE_tcp_bridge/` 소스는 원본 저장소와 합치기 쉽게 남겨 두지만 빌드, 시험, 패키징에서는 뺐어요. `BleBridgeProcessOwner`, `BleDriverLocator`, `BridgeLogTailer`는 지웠어요.
+- 앱 버전은 `1.6.0`이에요.
+
+**키보드 찾기**
+
+- 저장된 주소만 보지 않고 이름과 설정 서비스 0x7340으로 AhaKey를 찾아요(`ble.KeyboardPicker`, macOS 앱과 같은 방식). AhaKey 키보드는 주소가 바뀌기도 해요. 실제로 `AhaKey 685E`(DC:7F:68:5E:CA:18)가 `AhaKey 665E`(DC:7F:66:5E:CA:18)로 바뀐 적이 있어요.
+- 저장된 키보드가 안 보이고 키보드가 한 대만 보이면 그 키보드에 연결하고, 주소가 바뀐 사실을 연결 기록에 남겨요. 여러 대가 보이면 사용자가 선택해요.
+- 키보드 신호가 안 잡히고 Windows 페어링 기록만 있으면, 저장된 키보드나 하나뿐인 페어링 키보드로 한 번만 더 시도해요.
+
+**연결 유지**
+
+- 연결은 GATT 세션의 `MaintainConnection`을 켜고, 서비스 0x7340 안의 0x7341, 0x7343, 0x7344만 써요. 0x7344 알림 켜기가 성공해야 연결된 것으로 봐요.
+- 연결 직후 상태 조회를 보내고, 3초 안에 상태 프레임이 없으면 `NO_STATUS_RESPONSE`로 알리고 다시 연결해요. 예전 드라이버처럼 마지막 AI 상태(0x90)도 다시 보내요.
+- 연결에 실패하거나 끊기면 2, 4, 8, 16, 30초 간격으로 다시 시도해요. 그사이 사용자가 연결을 누르면 기다리지 않고 바로 시도하고, 연결 끊기를 누르면 멈춰요.
+- 쓰기 오류(Unreachable, 암호화 요구 등)는 15초 응답 대기 없이 바로 올라와요. 키보드가 암호화를 요구하면 한 번 `EncryptionRequired`로 다시 써 보고, 그래도 안 되면 `PAIRING_REQUIRED`예요.
+
+**문제 코드와 문제 창**
+
+- 연결이 안 되면 이유를 `ble.ProblemCode` 하나로 정해요. DLL이 알려 주는 코드는 `ADAPTER_MISSING`, `RADIO_OFF`, `NOT_FOUND`, `UNREACHABLE`, `PAIRING_REQUIRED`, `CONFIG_SERVICE_MISSING`, `CHARACTERISTIC_MISSING`, `NOTIFY_FAILED`, `GATT_REJECTED`, `NOT_LINKED`, `TIMEOUT`, `CANCELLED`, `INTERNAL`이고, Java가 정하는 코드는 `NO_STATUS_RESPONSE`, `LINK_LOST`, `MULTIPLE_KEYBOARDS`, `LEGACY_DRIVER_RUNNING`, `NATIVE_UNAVAILABLE`, `PORT_9000_BUSY`예요.
+- 문제 창은 코드별 설명과 할 일을 보여 주고, `ConnectionProblem.detailText()`(단계, GATT 상태, ATT 오류, HRESULT, 키보드, 시각)를 복사할 수 있게 해요.
+- 창을 띄울 때는 `ConnectionProblemPolicy`가 정해요. 사용자가 연결을 눌렀을 때, 사용자가 직접 고쳐야 하는 문제일 때, 연결이 끊긴 뒤 자동 재시도가 3번 연달아 실패했을 때만 띄우고, 같은 문제로는 다시 띄우지 않아요.
+
+**Kimi 9000**
+
+- USB와 블루투스 모두 Studio의 `KimiAhaKeyBridge`가 127.0.0.1:9000을 맡아요. 새로 확인한 상태가 없으면 자동 승인으로 답하지 않아요(fail-closed).
+- 다른 프로그램이 9000을 쓰고 있으면 `PORT_9000_BUSY`로 알려요. 이때는 Kimi 승인만 영향을 받아요.
+
+**예전 드라이버 감지**
+
+- 앱을 켤 때 `ble.LegacyDriverCheck`가 실행 중인 `BLE_tcp_driver.exe`와 로그인 시 자동 실행 항목(`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BLE_tcp_driver`)을 찾아요.
+- 예전 드라이버는 키보드 연결과 9000 포트를 붙잡고 있어서 사용자에게 끌지 물어봐요. 동의하면 프로세스를 끝내고 자동 실행 항목을 지운 뒤 연결하고, 그대로 두고 연결을 시도할 수도 있어요.
+- 이 컴퓨터에 저장된 키보드가 없으면 예전 드라이버가 저장한 키보드 주소를 첫 검색에 참고해요.
+
+**CI 확인**
+
+- `korean-build.yml`과 `ci.yml`의 Windows 작업은 `native/ahakey-ble`에서 `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, `cargo build --release --locked`를 돌려요. 드라이버 시험과 msbuild 단계는 지웠어요.
+- 이어서 `NativeBleSmokeTest`를 빌드한 DLL로 돌려요(`-Dahakey.ble.smoke=true -Dahakey.ble.native.path=<target/release>`). GitHub 러너에는 블루투스가 없어서 연결은 실패해야 하고, 실패 코드가 `NATIVE_UNAVAILABLE`나 `INTERNAL`이 아니며 어댑터 응답이 실제로 왔는지 확인해요. 이걸로 DLL 불러오기, FFI 호출, JSON 이벤트 전달을 확인해요. 시험이 건너뛰어져도 실패로 봐요.
+- 패키징 확인(`Test-ReleaseArtifactContents.ps1`, `Test-WindowsReleaseConfiguration.ps1`, `ReleaseArtifactContentsTest`)은 64비트 `ahakey_ble.dll`이 있어야 통과해요. `ble-driver\`, `BLE_tcp_driver.exe`, 지운 드라이버 클래스가 들어 있으면 실패해요. `Test-BleDriverPackaging.ps1`은 지웠어요.
+- macOS에서는 같은 스모크 시험을 macOS용 라이브러리로 돌려 `ADAPTER_MISSING`을 받았어요(시스템 속성 전달과 FFI 경로만 확인). Windows 결과는 CI에서 확인해요.
+
+**이 맥에서 직접 돌린 확인 (2026-12-03)**
+
+- `native/ahakey-ble`: `cargo fmt --check` 통과, `cargo clippy --all-targets -- -D warnings`(맥)와 `cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings` 통과, `cargo test` 23개 통과.
+- `ahakeyconfig-win-java`: `mvn -o test -Dtest='KeyboardPickerTest,ConnectionProblemPolicyTest,NativeBleLinkTest,LegacyDriverCheckTest,BleManager*Test,KoreanCatalogTest,LanguageManagerTest,HookDispatchServerTest,TaskActivityServiceTest,DeviceSyncServiceTest'` 통과. `KimiAhaKeyBridgeTest.occupiedPortDoesNotClaimRunningState` 하나는 맥에서만 실패해요(바꾸기 전 코드도 같아요).
+- 전체 `mvn -o test`: 441개 중 실패 1, 오류 25. 모두 제46절의 맥 전용 실패 목록(WCHISP, 릴리스 패키징, HookInstaller, Kimi 포트)에 들어 있고, 바꾸기 전 코드(407개 중 실패 1, 오류 22)와 비교해 새로 깨진 시험은 없어요. 오류 3개가 늘어난 것은 Windows에서만 도는 `ReleaseArtifactContentsTest`에 시험이 더해졌기 때문이에요.
+
+**상태**
+
+| 항목 | 코드 완료 | 자동 시험 | 수동 소프트웨어 확인 | 실기기 확인 |
+|---|---|---|---|---|
+| `ahakey_ble.dll`(Rust, WinRT) | 완료 | CI 결과 대기 | 미확인 | 미확인 |
+| Java 연결과 키보드 찾기(`NativeBleLink`, `KeyboardPicker`) | 완료 | CI 결과 대기 | 미확인 | 미확인 |
+| 문제 코드와 문제 창 | 완료 | CI 결과 대기 | 미확인 | 미확인 |
+| Kimi 9000을 Studio가 항상 맡기 | 완료 | CI 결과 대기 | 미확인 | 미확인 |
+| 예전 드라이버 감지와 정리 | 완료 | CI 결과 대기 | 미확인 | 미확인 |
+| 패키징(`app\native\win-x64\ahakey_ble.dll`)과 CI 확인 | 완료 | CI 결과 대기 | 미확인 | 미확인 |

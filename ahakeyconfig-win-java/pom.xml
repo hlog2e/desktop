@@ -6,7 +6,7 @@
 
     <groupId>com.example</groupId>
     <artifactId>ahakey-studio</artifactId>
-    <version>1.5.4</version>
+    <version>1.6.0</version>
     <packaging>jar</packaging>
 
     <properties>
@@ -15,6 +15,9 @@
         <maven.compiler.source>${java.version}</maven.compiler.source>
         <maven.compiler.target>${java.version}</maven.compiler.target>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <!-- Overridden on the command line by the native Bluetooth smoke test. -->
+        <ahakey.ble.smoke>false</ahakey.ble.smoke>
+        <ahakey.ble.native.path></ahakey.ble.native.path>
     </properties>
 
     <dependencies>
@@ -120,6 +123,15 @@
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <version>3.2.5</version>
+                <configuration>
+                    <!-- NativeBleSmokeTest runs only when CI passes
+                         -Dahakey.ble.smoke=true and the DLL folder. Pass both
+                         explicitly so they always reach the forked test JVM. -->
+                    <systemPropertyVariables>
+                        <ahakey.ble.smoke>${ahakey.ble.smoke}</ahakey.ble.smoke>
+                        <ahakey.ble.native.path>${ahakey.ble.native.path}</ahakey.ble.native.path>
+                    </systemPropertyVariables>
+                </configuration>
             </plugin>
 
             <plugin>

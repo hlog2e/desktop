@@ -71,7 +71,6 @@ if ($AppVersion -ne $pomVersion) {
     throw "Release version $AppVersion does not match pom.xml $pomVersion"
 }
 
-$baselineAppDir = Join-Path $BaselineInstallDir "app"
 $baselineRuntime = Join-Path $BaselineInstallDir "runtime"
 $currentJar = Join-Path $projectDir "target\ahakey-studio-$AppVersion.jar"
 $currentLibDir = Join-Path $projectDir "target\lib"
@@ -148,27 +147,19 @@ Get-ChildItem -LiteralPath $currentLibDir |
 # never part of the installer. Publish them with New-LocalVoicePack.ps1.
 Write-Output "LOCAL_VOICE_NOT_BUNDLED=PASS"
 
-$bleDriver = @(
-    (Join-Path $projectDir "BLE_tcp_driver.exe"),
-    (Join-Path $projectDir "..\BLE_tcp_bridge\bin\Release\BLE_tcp_driver.exe"),
-    (Join-Path $baselineAppDir "ble-driver\BLE_tcp_driver.exe"),
-    (Join-Path $baselineAppDir "BLE_tcp_driver.exe")
-) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-if (-not $bleDriver) {
-    Write-Output "BLE_DRIVER_BUILD=FAIL"
-    throw "BLE_tcp_driver.exe is missing. Build BLE_tcp_bridge Release before packaging."
+# Bluetooth runs in-process through ahakey_ble.dll (JNA). The old C#
+# BLE_tcp_driver.exe is no longer built or packaged; the artifact gate below
+# rejects any ble-driver folder. jpackage turns the input folder into app\,
+# so the DLL lands at app\native\win-x64\ahakey_ble.dll.
+$nativeBle = Join-Path $projectDir "native\ahakey-ble\target\release\ahakey_ble.dll"
+if (-not (Test-Path -LiteralPath $nativeBle -PathType Leaf)) {
+    Write-Output "NATIVE_BLE_BUILD=FAIL"
+    throw "Native Bluetooth module is missing: $nativeBle. Build it first: cargo build --release --locked (in native\ahakey-ble)."
 }
-Write-Output "BLE_DRIVER_BUILD=PASS"
-$bleDriverStage = Join-Path $inputDir "ble-driver"
-New-Item -ItemType Directory -Force -Path $bleDriverStage | Out-Null
-Copy-Item -LiteralPath $bleDriver -Destination (Join-Path $bleDriverStage "BLE_tcp_driver.exe")
-if (-not (Test-Path -LiteralPath (Join-Path $bleDriverStage "BLE_tcp_driver.exe") -PathType Leaf)) {
-    Write-Output "BLE_DRIVER_PACKAGED=FAIL"
-    throw "BLE driver was not staged at the canonical app/ble-driver path."
-}
-Write-Output "BLE_DRIVER_PACKAGED=PASS"
-Write-Output "BLE_DRIVER_RELEASE_PATH=$bleDriverStage\BLE_tcp_driver.exe"
-& (Join-Path $projectDir "Test-BleDriverPackaging.ps1") -ReleaseInputDir $inputDir
+Write-Output "NATIVE_BLE_BUILD=PASS"
+$nativeBleStage = Join-Path $inputDir "native\win-x64"
+New-Item -ItemType Directory -Force -Path $nativeBleStage | Out-Null
+Copy-Item -LiteralPath $nativeBle -Destination (Join-Path $nativeBleStage "ahakey_ble.dll")
 
 if (-not [string]::IsNullOrWhiteSpace($FirmwareHex)) {
     $firmwareDir = Join-Path $inputDir "firmware"

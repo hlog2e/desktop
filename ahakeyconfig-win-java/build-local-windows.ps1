@@ -27,9 +27,12 @@ if ($parsedVersion.Major -gt 255 -or $parsedVersion.Minor -gt 255 -or $parsedVer
 $jarName = "ahakey-studio-$sourceVersion.jar"
 $jar = Join-Path $PSScriptRoot "target\$jarName"
 $lib = Join-Path $PSScriptRoot "target\lib"
-$bridge = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\BLE_tcp_bridge\bin\Release\BLE_tcp_driver.exe"))
+$nativeBle = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "native\ahakey-ble\target\release\ahakey_ble.dll"))
 $jpackage = Join-Path $JdkHome "bin\jpackage.exe"
-foreach ($required in @($jar, $lib, $bridge, $jpackage, $RuntimeImage, $IconPath)) {
+if (-not (Test-Path -LiteralPath $nativeBle -PathType Leaf)) {
+    throw "Native Bluetooth module is missing: $nativeBle. Build it first: cargo build --release --locked (in native\ahakey-ble)."
+}
+foreach ($required in @($jar, $lib, $jpackage, $RuntimeImage, $IconPath)) {
     if (-not (Test-Path -LiteralPath $required)) { throw "Missing build input: $required" }
 }
 & (Join-Path $PSScriptRoot "Test-ReleaseArtifactContents.ps1") -JarPath $jar
@@ -46,12 +49,12 @@ $installers = Join-Path $build "installer"
 New-Item -ItemType Directory -Path $inputDir, $images, $installers -Force | Out-Null
 Copy-Item -LiteralPath $jar -Destination $inputDir
 Copy-Item -LiteralPath $lib -Destination (Join-Path $inputDir "lib") -Recurse
-New-Item -ItemType Directory -Path (Join-Path $inputDir "ble-driver") | Out-Null
-Copy-Item -LiteralPath $bridge -Destination (Join-Path $inputDir "ble-driver\BLE_tcp_driver.exe")
-if (Test-Path -LiteralPath "$bridge.config") {
-    Copy-Item -LiteralPath "$bridge.config" -Destination (Join-Path $inputDir "ble-driver\BLE_tcp_driver.exe.config")
-}
-& (Join-Path $PSScriptRoot "Test-BleDriverPackaging.ps1") -ReleaseInputDir $inputDir
+# Becomes app\native\win-x64\ahakey_ble.dll in the app image.
+$nativeDir = Join-Path $inputDir "native\win-x64"
+New-Item -ItemType Directory -Path $nativeDir -Force | Out-Null
+Copy-Item -LiteralPath $nativeBle -Destination (Join-Path $nativeDir "ahakey_ble.dll")
+& (Join-Path $PSScriptRoot "Test-ReleaseArtifactContents.ps1") `
+    -JarPath (Join-Path $inputDir $jarName) -ReleaseInputDir $inputDir
 
 $arguments = @(
     "--type", "app-image", "--name", "AhaKeyStudio",
@@ -73,12 +76,14 @@ $arguments = @(
 if ($LASTEXITCODE -ne 0) { throw "App-image build failed: $LASTEXITCODE" }
 $image = Join-Path $images "AhaKeyStudio"
 if (-not (Test-Path (Join-Path $image "AhaKeyStudio.exe"))) { throw "EXE missing" }
+& (Join-Path $PSScriptRoot "Test-ReleaseArtifactContents.ps1") `
+    -JarPath (Join-Path $image "app\$jarName") -AppImageDir $image
 @"
 AhaKey Studio $version — русский интерфейс
 
 Запуск: AhaKeyStudio.exe. Сохраняйте папки app и runtime рядом с EXE.
 Язык: Ещё → Язык / Language → Русский, затем перезапустите приложение.
-Java и BLE-мост включены в комплект.
+Java и модуль Bluetooth (ahakey_ble.dll) включены в комплект; отдельный BLE-драйвер больше не нужен.
 Модели локального распознавания речи, прошивка и WCHISP не включены.
 Это локальная сборка без цифровой подписи издателя.
 "@ | Set-Content -LiteralPath (Join-Path $image "ПРОЧИТАЙТЕ.txt") -Encoding UTF8

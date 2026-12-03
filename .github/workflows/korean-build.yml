@@ -47,18 +47,45 @@ jobs:
           java-package: jdk+fx
           cache: maven
 
-      - uses: microsoft/setup-msbuild@v2
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
-      - name: Test BLE driver
-        shell: pwsh
-        run: ./BLE_tcp_bridge/tests/Run-DriverTests.ps1
-
-      - name: Build BLE driver
+      # Bluetooth runs in-process through ahakey_ble.dll (JNA). The old C#
+      # BLE_tcp_driver.exe in BLE_tcp_bridge/ is kept as source only and is
+      # no longer built, tested or packaged.
+      - name: Check, test and build native Bluetooth module
+        working-directory: ahakeyconfig-win-java/native/ahakey-ble
         shell: pwsh
         run: |
-          msbuild BLE_tcp_bridge/BLE_tcp_driver.csproj /restore /p:Configuration=Release /p:Platform=AnyCPU /v:minimal
-          if ($LASTEXITCODE -ne 0) { throw "BLE driver build failed" }
-          Get-Item BLE_tcp_bridge/bin/Release/BLE_tcp_driver.exe
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { throw "cargo fmt --check failed" }
+          cargo clippy --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
+          Get-Item target/release/ahakey_ble.dll
+
+      # The runner has no Bluetooth, so connect must fail with a code the DLL
+      # reported (ADAPTER_MISSING, RADIO_OFF or NOT_FOUND). NATIVE_UNAVAILABLE
+      # or INTERNAL fails the job: the DLL did not load or the FFI/JSON path broke.
+      - name: Smoke test native Bluetooth module from Java
+        working-directory: ahakeyconfig-win-java
+        shell: pwsh
+        run: |
+          $native = (Resolve-Path native/ahakey-ble/target/release).Path
+          mvn -B -ntp "-Dtest=NativeBleSmokeTest" "-Dsurefire.failIfNoSpecifiedTests=false" "-Dahakey.ble.smoke=true" "-Dahakey.ble.native.path=$native" test
+          $code = $LASTEXITCODE
+          $report = "target/surefire-reports/com.example.ahakey.ble.NativeBleSmokeTest.txt"
+          if (Test-Path $report) { Get-Content $report }
+          if ($code -ne 0) { throw "Native Bluetooth smoke test failed: $code" }
+          # A skipped test would also exit 0; make sure it really ran.
+          if (-not (Test-Path $report) -or -not (Select-String -Path $report -Quiet -Pattern 'Tests run: 1, Failures: 0, Errors: 0, Skipped: 0')) {
+            throw "Native Bluetooth smoke test did not run"
+          }
 
       - name: Test and package Java client
         working-directory: ahakeyconfig-win-java

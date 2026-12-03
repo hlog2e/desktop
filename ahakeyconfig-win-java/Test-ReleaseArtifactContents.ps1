@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$JarPath,
     [string]$ReleaseInputDir = "",
+    [string]$AppImageDir = "",
     [switch]$RequireWchIsp
 )
 
@@ -29,9 +30,21 @@ $requiredEntries = @(
     "com/example/ahakey/service/UsbHidTransport.class",
     "com/example/ahakey/service/GifUploadRules.class",
     "com/example/ahakey/service/LightOperationCoordinator.class",
-    "com/example/ahakey/service/BleBridgeProcessOwner.class",
     "com/example/ahakey/service/ScreenAnimationAssetStore.class",
-    "com/example/ahakey/service/BleDriverLocator.class",
+    "com/example/ahakey/ble/BleLink.class",
+    "com/example/ahakey/ble/NativeBleLink.class",
+    "com/example/ahakey/ble/NativeBleApi.class",
+    "com/example/ahakey/ble/JnaNativeBleApi.class",
+    "com/example/ahakey/ble/KeyboardPicker.class",
+    "com/example/ahakey/ble/KeyboardCandidate.class",
+    "com/example/ahakey/ble/SavedKeyboard.class",
+    "com/example/ahakey/ble/SavedKeyboardStore.class",
+    "com/example/ahakey/ble/ConnectionProblem.class",
+    "com/example/ahakey/ble/ConnectionProblemPolicy.class",
+    "com/example/ahakey/ble/ProblemCode.class",
+    "com/example/ahakey/ble/BleWriteException.class",
+    "com/example/ahakey/ble/UnavailableBleLink.class",
+    "com/example/ahakey/ble/LegacyDriverCheck.class",
     "com/example/ahakey/app/ApplicationLifecycle.class",
     "com/example/ahakey/SingleInstanceChecker.class",
     "com/example/ahakey/firmware/IntelHexValidator.class",
@@ -88,11 +101,61 @@ $requiredEntries = @(
     "wchisp/wchisp-runtime.json"
 )
 
+# The C# BLE driver (BLE_tcp_driver.exe over TCP 9000) was replaced by the
+# in-process ahakey_ble.dll; its Java owner classes must not come back.
+$forbiddenEntries = @(
+    "com/example/ahakey/service/BleBridgeProcessOwner.class",
+    "com/example/ahakey/service/BleDriverLocator.class",
+    "com/example/ahakey/diagnostics/BridgeLogTailer.class"
+)
+
+# Native Bluetooth module inside a release input (the future app\ folder)
+# or an app image: present, a 64-bit Windows DLL, and no old driver beside it.
+function Assert-NativeBleLayout {
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][string]$DllRelativePath,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    $dll = Join-Path $Root $DllRelativePath
+    if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) {
+        throw "$Label is missing the native Bluetooth module: $dll"
+    }
+    $bytes = [IO.File]::ReadAllBytes($dll)
+    $isPe64 = $false
+    if ($bytes.Length -ge 64 -and $bytes[0] -eq 0x4D -and $bytes[1] -eq 0x5A) {
+        $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+        if ($peOffset -gt 0 -and $peOffset + 6 -le $bytes.Length -and
+            $bytes[$peOffset] -eq 0x50 -and $bytes[$peOffset + 1] -eq 0x45 -and
+            $bytes[$peOffset + 2] -eq 0 -and $bytes[$peOffset + 3] -eq 0) {
+            $isPe64 = [BitConverter]::ToUInt16($bytes, $peOffset + 4) -eq 0x8664
+        }
+    }
+    if (-not $isPe64) {
+        throw "$Label native Bluetooth module is not a 64-bit Windows DLL: $dll"
+    }
+    $legacy = @(Get-ChildItem -LiteralPath $Root -Recurse -Force |
+        Where-Object {
+            ($_.PSIsContainer -and $_.Name -ieq "ble-driver") -or
+            (-not $_.PSIsContainer -and $_.Name -like "BLE_tcp_driver*")
+        } | ForEach-Object { $_.FullName })
+    if ($legacy.Count -gt 0) {
+        throw "$Label must not contain the old BLE driver: $($legacy -join ', ')"
+    }
+    Write-Output "NATIVE_BLE_PACKAGED=OK"
+    Write-Output "NATIVE_BLE_DLL=$dll"
+    Write-Output "LEGACY_BLE_DRIVER_ABSENT=OK"
+}
+
 $archive = [IO.Compression.ZipFile]::OpenRead($resolvedJar)
 try {
     $missing = @($requiredEntries | Where-Object { $null -eq $archive.GetEntry($_) })
     if ($missing.Count -gt 0) {
         throw "Release JAR is missing required P0 entries: $($missing -join ', ')"
+    }
+    $stale = @($forbiddenEntries | Where-Object { $null -ne $archive.GetEntry($_) })
+    if ($stale.Count -gt 0) {
+        throw "Release JAR still contains removed BLE driver classes: $($stale -join ', ')"
     }
     $modelConfigEntry = $archive.GetEntry("model_config.properties")
     $modelConfigReader = New-Object System.IO.StreamReader($modelConfigEntry.Open())
@@ -141,4 +204,17 @@ if (-not [string]::IsNullOrWhiteSpace($ReleaseInputDir)) {
     }
     Write-Output "LOCAL_VOICE_NOT_BUNDLED=OK"
     if ($RequireWchIsp) { Write-Output "WCHISP_CHIP_DATABASE_RELEASE_INPUT=OK" }
+    # jpackage copies the input folder to app\, so this becomes
+    # app\native\win-x64\ahakey_ble.dll where JnaNativeBleApi looks for it.
+    Assert-NativeBleLayout -Root $resolvedInput `
+        -DllRelativePath "native\win-x64\ahakey_ble.dll" -Label "Release input"
+}
+
+if (-not [string]::IsNullOrWhiteSpace($AppImageDir)) {
+    $resolvedImage = [IO.Path]::GetFullPath($AppImageDir)
+    if (-not (Test-Path -LiteralPath $resolvedImage -PathType Container)) {
+        throw "App image directory does not exist: $resolvedImage"
+    }
+    Assert-NativeBleLayout -Root $resolvedImage `
+        -DllRelativePath "app\native\win-x64\ahakey_ble.dll" -Label "App image"
 }

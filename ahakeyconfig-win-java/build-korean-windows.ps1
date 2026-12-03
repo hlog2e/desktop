@@ -7,9 +7,10 @@
 )
 
 # Korean build of AhaKey Studio for this fork.
-# Inputs: `mvn clean package` output (target/*.jar, target/lib) and the BLE driver
-# built from ../BLE_tcp_bridge (bin/Release/BLE_tcp_driver.exe). $JdkHome must be
-# a JDK 17 whose jmods include JavaFX (for example Liberica "jdk+fx").
+# Inputs: `mvn clean package` output (target/*.jar, target/lib) and the native
+# Bluetooth module built from native/ahakey-ble (`cargo build --release --locked`,
+# target/release/ahakey_ble.dll). $JdkHome must be a JDK 17 whose jmods include
+# JavaFX (for example Liberica "jdk+fx"). The old C# BLE driver is not packaged.
 # Outputs: a portable app folder + zip, and with -WixBin a Korean setup EXE.
 # Not included: local voice models (downloaded inside the app), firmware HEX and
 # the vendor WCHISP flasher.
@@ -33,10 +34,13 @@ if ($parsedVersion.Major -gt 255 -or $parsedVersion.Minor -gt 255 -or $parsedVer
 $jarName = "ahakey-studio-$sourceVersion.jar"
 $jar = Join-Path $PSScriptRoot "target\$jarName"
 $lib = Join-Path $PSScriptRoot "target\lib"
-$bridge = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\BLE_tcp_bridge\bin\Release\BLE_tcp_driver.exe"))
+$nativeBle = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "native\ahakey-ble\target\release\ahakey_ble.dll"))
 $jpackage = Join-Path $JdkHome "bin\jpackage.exe"
 $jlink = Join-Path $JdkHome "bin\jlink.exe"
-foreach ($required in @($jar, $lib, $bridge, $jpackage, $jlink, $IconPath)) {
+if (-not (Test-Path -LiteralPath $nativeBle -PathType Leaf)) {
+    throw "Native Bluetooth module is missing: $nativeBle. Build it first: cargo build --release --locked (in native\ahakey-ble)."
+}
+foreach ($required in @($jar, $lib, $jpackage, $jlink, $IconPath)) {
     if (-not (Test-Path -LiteralPath $required)) { throw "Missing build input: $required" }
 }
 & (Join-Path $PSScriptRoot "Test-ReleaseArtifactContents.ps1") -JarPath $jar
@@ -65,12 +69,13 @@ if (-not ($listed -match '^javafx.controls')) { throw "Runtime image is missing 
 
 Copy-Item -LiteralPath $jar -Destination $inputDir
 Copy-Item -LiteralPath $lib -Destination (Join-Path $inputDir "lib") -Recurse
-New-Item -ItemType Directory -Path (Join-Path $inputDir "ble-driver") | Out-Null
-Copy-Item -LiteralPath $bridge -Destination (Join-Path $inputDir "ble-driver\BLE_tcp_driver.exe")
-if (Test-Path -LiteralPath "$bridge.config") {
-    Copy-Item -LiteralPath "$bridge.config" -Destination (Join-Path $inputDir "ble-driver\BLE_tcp_driver.exe.config")
-}
-& (Join-Path $PSScriptRoot "Test-BleDriverPackaging.ps1") -ReleaseInputDir $inputDir
+# jpackage puts the input folder in app\, where JnaNativeBleApi looks for
+# app\native\win-x64\ahakey_ble.dll.
+$nativeDir = Join-Path $inputDir "native\win-x64"
+New-Item -ItemType Directory -Path $nativeDir -Force | Out-Null
+Copy-Item -LiteralPath $nativeBle -Destination (Join-Path $nativeDir "ahakey_ble.dll")
+& (Join-Path $PSScriptRoot "Test-ReleaseArtifactContents.ps1") `
+    -JarPath (Join-Path $inputDir $jarName) -ReleaseInputDir $inputDir
 
 $arguments = @(
     "--type", "app-image", "--name", $AppName,
@@ -93,11 +98,15 @@ $arguments = @(
 if ($LASTEXITCODE -ne 0) { throw "App-image build failed: $LASTEXITCODE" }
 $image = Join-Path $images $AppName
 if (-not (Test-Path (Join-Path $image "$AppName.exe"))) { throw "EXE missing" }
+& (Join-Path $PSScriptRoot "Test-ReleaseArtifactContents.ps1") `
+    -JarPath (Join-Path $image "app\$jarName") -AppImageDir $image
 @"
 AhaKey Studio $version 한국어판
 
 실행: $AppName.exe를 두 번 클릭해요. app, runtime 폴더를 EXE 옆에 그대로 두세요.
-Java와 BLE 드라이버가 들어 있어 따로 설치할 것이 없어요.
+Java와 블루투스 연결 모듈이 들어 있어 따로 설치할 것이 없어요.
+블루투스로 쓰려면 Windows 설정에서 키보드를 먼저 페어링해요. 그다음은 앱이 키보드를 찾아 연결해요.
+예전 버전의 BLE 드라이버 창은 이제 쓰지 않아요.
 로컬 음성 인식 모델은 앱 안에서 켤 때 내려받아요. 펌웨어 파일과 WCHISP 도구는 들어 있지 않아요.
 게시자 서명이 없는 빌드라 Windows가 경고하면 '추가 정보'를 누른 뒤 '실행'을 눌러요.
 "@ | Set-Content -LiteralPath (Join-Path $image "읽어 주세요.txt") -Encoding UTF8

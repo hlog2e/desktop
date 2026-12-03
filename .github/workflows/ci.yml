@@ -84,6 +84,36 @@ jobs:
           distribution: temurin
           java-version: "17"
           cache: maven
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      # Bluetooth runs in-process through ahakey_ble.dll (JNA); the C#
+      # BLE_tcp_driver.exe is no longer built. Same checks as korean-build.yml.
+      - name: Check, test and build native Bluetooth module
+        working-directory: ahakeyconfig-win-java/native/ahakey-ble
+        shell: pwsh
+        run: |
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { throw "cargo fmt --check failed" }
+          cargo clippy --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
+          cargo test --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
+          Get-Item target/release/ahakey_ble.dll
+      - name: Smoke test native Bluetooth module from Java
+        shell: pwsh
+        run: |
+          $native = (Resolve-Path native/ahakey-ble/target/release).Path
+          mvn -B -ntp "-Dtest=NativeBleSmokeTest" "-Dsurefire.failIfNoSpecifiedTests=false" "-Dahakey.ble.smoke=true" "-Dahakey.ble.native.path=$native" test
+          $code = $LASTEXITCODE
+          $report = "target/surefire-reports/com.example.ahakey.ble.NativeBleSmokeTest.txt"
+          if (Test-Path $report) { Get-Content $report }
+          if ($code -ne 0) { throw "Native Bluetooth smoke test failed: $code" }
+          if (-not (Test-Path $report) -or -not (Select-String -Path $report -Quiet -Pattern 'Tests run: 1, Failures: 0, Errors: 0, Skipped: 0')) {
+            throw "Native Bluetooth smoke test did not run"
+          }
       - name: Test and verify complete runtime artifact
         run: mvn -B -q clean package
       - name: Validate release configuration
