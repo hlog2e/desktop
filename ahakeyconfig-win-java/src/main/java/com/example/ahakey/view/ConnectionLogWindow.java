@@ -67,7 +67,7 @@ public final class ConnectionLogWindow {
     private final ComboBox<Detail> detail = new ComboBox<>(FXCollections.observableArrayList(Detail.values()));
     private final CheckBox hidePolls = new CheckBox("상태 확인 숨기기");
     private final CheckBox showApp = new CheckBox("앱");
-    private final CheckBox showDriver = new CheckBox("BLE 드라이버");
+    private final CheckBox showDriver = new CheckBox("블루투스");
     private final CheckBox showFrames = new CheckBox("주고받은 데이터");
     private final TextField search = new TextField();
     private final ToggleButton pause = new ToggleButton("일시 정지");
@@ -197,7 +197,7 @@ public final class ConnectionLogWindow {
         visible.setPredicate(entry -> {
             switch (entry.source()) {
                 case APP -> { if (!showApp.isSelected()) return false; }
-                case BRIDGE -> { if (!showDriver.isSelected()) return false; }
+                case BLUETOOTH -> { if (!showDriver.isSelected()) return false; }
                 case TX, RX -> {
                     if (!showFrames.isSelected() || level != Detail.RAW) return false;
                     if (hidePolls.isSelected() && ConnectionLog.isStatusPoll(entry)) return false;
@@ -262,7 +262,7 @@ public final class ConnectionLogWindow {
     private static String sourceName(Entry entry) {
         return switch (entry.source()) {
             case APP -> "앱";
-            case BRIDGE -> "BLE 드라이버";
+            case BLUETOOTH -> "블루투스";
             case TX -> "키보드로 보냄 (" + entry.transport() + ")";
             case RX -> "키보드에서 받음 (" + entry.transport() + ")";
         };
@@ -281,7 +281,7 @@ public final class ConnectionLogWindow {
             if (empty || entry == null) { setText(null); setGraphic(null); setStyle(""); return; }
             String tag = switch (entry.source()) {
                 case APP -> "앱";
-                case BRIDGE -> "드라이버";
+                case BLUETOOTH -> "블루투스";
                 case TX -> "→ " + entry.transport();
                 case RX -> "← " + entry.transport();
             };
@@ -294,7 +294,7 @@ public final class ConnectionLogWindow {
             String color = switch (entry.level()) {
                 case ERROR -> "#b91c1c";
                 case WARN -> "#b45309";
-                case INFO -> entry.source() == ConnectionLog.Source.BRIDGE ? "#1d4ed8" : "#111827";
+                case INFO -> entry.source() == ConnectionLog.Source.BLUETOOTH ? "#1d4ed8" : "#111827";
                 case DEBUG -> entry.isFrame() ? "#4b5563" : "#6b7280";
             };
             String weight = isDisconnect(entry) || message.contains("연결했어요") || message.contains("연결됐")

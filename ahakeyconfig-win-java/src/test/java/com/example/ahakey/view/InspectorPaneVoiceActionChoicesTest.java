@@ -75,15 +75,18 @@ class InspectorPaneVoiceActionChoicesTest {
         String source = Files.readString(Path.of(
             "src/main/java/com/example/ahakey/view/TopBar.java"));
         // Lite single-row layout: the AhaType status and master switch sit after
-        // the connect button; voice starts and stops with the switch. The BLE
-        // driver opens from the connection block instead of its own button.
+        // the connect button; voice starts and stops with the switch. The
+        // connection block connects, or explains why the keyboard is not
+        // connected; there is no BLE driver to open any more.
         String flat = source.replaceAll("\\s+", " ");
         assertTrue(flat.contains("titleBox, infoPills, spacer, actionButtons, "
             + "ahaTypeControls, rightSpacer, configStatus, menuBar"));
         assertFalse(source.contains("configModeButton"),
             "edit/save lives in the inspector, not in the top bar");
         assertTrue(source.contains("ahaTypeSwitch = createSwitch()"));
-        assertTrue(source.contains("setupBleButtonLongPress(connectionPill)"));
+        assertTrue(source.contains("handleConnectionPillClick()"));
+        assertFalse(source.contains("BleDriverLocator"));
+        assertFalse(source.contains("setupBleButtonLongPress"));
         assertFalse(source.contains("\"button-ble\""));
     }
 }

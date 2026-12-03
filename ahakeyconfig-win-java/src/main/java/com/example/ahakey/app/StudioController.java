@@ -2,6 +2,11 @@ package com.example.ahakey.app;
 
 import static com.example.ahakey.util.LanguageManager.localize;
 
+import com.example.ahakey.ble.ConnectionProblem;
+import com.example.ahakey.ble.ConnectionProblemPolicy;
+import com.example.ahakey.ble.KeyboardCandidate;
+import com.example.ahakey.ble.LegacyDriverCheck;
+import com.example.ahakey.ble.SavedKeyboardStore;
 import com.example.ahakey.config.ModelConfig;
 import com.example.ahakey.model.*;
 import com.example.ahakey.platform.VoiceRelayPlatform;
@@ -22,6 +27,8 @@ import com.example.ahakey.util.StudioStore;
 import com.example.ahakey.util.LanguageManager;
 import com.example.ahakey.update.SemanticVersion;
 import javafx.application.Platform;
+import javafx.beans.property.ReadOnlyObjectProperty;
+import javafx.beans.property.SimpleObjectProperty;
 import javafx.stage.FileChooser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -61,6 +68,27 @@ public class StudioController {
         new StatusRefreshScheduler();
     private volatile boolean manuallyDisconnected;
     private volatile String lastConnectionError;
+    private final ConnectionProblemPolicy problemPolicy = new ConnectionProblemPolicy();
+    private final SimpleObjectProperty<ConnectionProblem> connectionProblem = new SimpleObjectProperty<>();
+    private volatile ConnectionUi connectionUi;
+
+    /**
+     * Windows the view opens for connection problems. Called on the JavaFX
+     * thread. Set by the main window with {@link #setConnectionUi}.
+     */
+    public interface ConnectionUi {
+        /** Explains why the keyboard is not connected and what to do. */
+        void showProblem(ConnectionProblem problem);
+
+        /** Several keyboards are in range: let the user pick one ({@link #connectToKeyboard}). */
+        void showKeyboardChooser(List<KeyboardCandidate> candidates);
+
+        /**
+         * The old BLE driver is running or starts at sign-in. Ask the user, then
+         * call {@link #stopLegacyDriverAndConnect} or {@link #connectKeepingLegacyDriver}.
+         */
+        void showLegacyDriver(LegacyDriverCheck.Found found);
+    }
     private final AtomicLong voiceFirmwareProbeGeneration = new AtomicLong();
     /** Only one manual approval alert may be active; concurrent requests fail closed. */
     private final java.util.concurrent.locks.ReentrantLock approvalDialogLock =
@@ -78,7 +106,7 @@ public class StudioController {
         studioState.loadFromPersisted(StudioStore.loadOrDefault());
         lastSyncedRevision = studioState.getRevision();
 
-        bleManager = BleManager.fromEnvironment(new BleManager.BleCallback() {
+        bleManager = new BleManager(new BleManager.BleCallback() {
             @Override
             public void onConnected() {
                 logger.info("收到设备连接通知");
@@ -86,13 +114,6 @@ public class StudioController {
                     DeviceStatus status = bleManager.getCachedStatus();
                     applyBleStatus(status);
                 });
-                // 有线（USB HID）连接时启动 Kimi AhaKey 桥接（无线模式下 9000 端口已由 BLE-TCP bridge 占用）
-                if (bleManager.isUsbConnected()
-                    && !bleManager.isBleBridgeSessionActive()) {
-                    kimiAhaKeyBridge.start();
-                } else {
-                    kimiAhaKeyBridge.stop();
-                }
                 // 启动定时轮询（BLE通知不可靠，需要主动查询）
                 startStatusPolling();
                 refreshVoiceFirmwareGate();
@@ -104,7 +125,6 @@ public class StudioController {
                 setLastKnownFirmwareVersion(null);
                 workModeSynchronizer.invalidateSession();
                 Platform.runLater(() -> deviceStatus.setConnected(false));
-                kimiAhaKeyBridge.stop();
                 // 停止定时轮询
                 stopStatusPolling();
             }
@@ -119,9 +139,51 @@ public class StudioController {
 
             @Override
             public void onError(String message) {
-                if (isTransientConnectionError(message)) {
-                    lastConnectionError = message;
+                Platform.runLater(() -> studioState.syncStatusProperty().set(message));
+            }
+
+            @Override
+            public void onConnectionProblem(ConnectionProblem problem, boolean userInitiated,
+                                            int consecutiveFailures) {
+                boolean show = problemPolicy.shouldShow(problem, userInitiated, consecutiveFailures);
+                logger.info("Connection problem {} (user={}, failures={}, dialog={})",
+                    problem.summary(), userInitiated, consecutiveFailures, show);
+                String title = problemTitle(problem);
+                lastConnectionError = title;
+                Platform.runLater(() -> {
+                    connectionProblem.set(problem);
+                    deviceStatus.setScanning(false);
+                    studioState.syncStatusProperty().set(title);
+                    ConnectionUi ui = connectionUi;
+                    if (show && ui != null) {
+                        ui.showProblem(problem);
+                    }
+                });
+            }
+
+            @Override
+            public void onConnectionProblemResolved() {
+                problemPolicy.resolved();
+                Platform.runLater(() -> connectionProblem.set(null));
+            }
+
+            @Override
+            public void onKeyboardChoiceNeeded(List<KeyboardCandidate> candidates, boolean userInitiated) {
+                if (!userInitiated) {
+                    return;
                 }
+                Platform.runLater(() -> {
+                    ConnectionUi ui = connectionUi;
+                    if (ui != null) {
+                        ui.showKeyboardChooser(candidates);
+                    }
+                });
+            }
+
+            @Override
+            public void onKeyboardAddressChanged(String previousAddress, KeyboardCandidate keyboard) {
+                String message = languageManager.getString("connection-problem.address-changed",
+                    keyboard.displayName());
                 Platform.runLater(() -> studioState.syncStatusProperty().set(message));
             }
         });
@@ -162,8 +224,120 @@ public class StudioController {
         bleManager.setTransportSessionInvalidationListener(
             workModeSynchronizer::invalidateSession);
 
-        // KimiAhaKeyBridge 在设备连接后按连接类型决定是否启动（见 onConnected）
+        // Kimi's approval script reads the lever over 127.0.0.1:9000. With
+        // Bluetooth inside the app there is no driver holding that port any
+        // more, so Studio answers it for USB and Bluetooth alike. It fails
+        // closed: without a fresh status it never reports auto-approve.
         kimiAhaKeyBridge = new com.example.ahakey.service.KimiAhaKeyBridge(approvalService);
+        if (!simulateBle) {
+            kimiAhaKeyBridge.start();
+            if (!kimiAhaKeyBridge.isRunning()) {
+                logger.warn("Kimi bridge could not listen on 127.0.0.1:9000");
+            }
+        }
+    }
+
+    /** False when another program holds port 9000, so Kimi approvals cannot reach Studio. */
+    public boolean isKimiBridgeRunning() {
+        // Simulation mode never opens the port; there is nothing to warn about.
+        return simulateBle || kimiAhaKeyBridge.isRunning();
+    }
+
+    /** The current reason the keyboard is not connected, or null. Updated on the JavaFX thread. */
+    public ReadOnlyObjectProperty<ConnectionProblem> connectionProblemProperty() {
+        return connectionProblem;
+    }
+
+    public void setConnectionUi(ConnectionUi ui) {
+        this.connectionUi = ui;
+    }
+
+    public String problemTitle(ConnectionProblem problem) {
+        return languageManager.getString("connection-problem." + problem.code().key() + ".title");
+    }
+
+    /**
+     * Starts connecting without user action (app start). The old driver is
+     * checked first because it would hold the keyboard and port 9000.
+     */
+    public void startAutoConnect() {
+        if (simulateBle) {
+            return;
+        }
+        Thread start = new Thread(() -> {
+            LegacyDriverCheck.Found legacy = LegacyDriverCheck.find();
+            adoptLegacySavedKeyboard(legacy);
+            if (legacy.any()) {
+                logger.info("Old BLE driver found: processes={}, autoStart={}",
+                    legacy.processes().size(), legacy.autoStart());
+                Platform.runLater(() -> {
+                    ConnectionUi ui = connectionUi;
+                    if (ui != null) {
+                        ui.showLegacyDriver(legacy);
+                    } else {
+                        connectKeepingLegacyDriver();
+                    }
+                });
+                return;
+            }
+            Platform.runLater(this::connectAutomatically);
+        }, "startup-connect");
+        start.setDaemon(true);
+        start.start();
+    }
+
+    /** Stops the old driver and its sign-in entry (after the user agreed), then connects. */
+    public void stopLegacyDriverAndConnect(LegacyDriverCheck.Found legacy) {
+        Thread stop = new Thread(() -> {
+            boolean clean = LegacyDriverCheck.stopAndDisable(legacy);
+            logger.info("Old BLE driver stopped: {}", clean);
+            Platform.runLater(() -> {
+                if (!kimiAhaKeyBridge.isRunning()) {
+                    // Port 9000 is free now that the driver is gone.
+                    kimiAhaKeyBridge.start();
+                }
+                connectAutomatically();
+            });
+        }, "legacy-driver-stop");
+        stop.setDaemon(true);
+        stop.start();
+    }
+
+    /** The user kept the old driver running; try anyway. */
+    public void connectKeepingLegacyDriver() {
+        connectAutomatically();
+    }
+
+    private void connectAutomatically() {
+        if (manuallyDisconnected) {
+            return;
+        }
+        deviceStatus.setScanning(true);
+        bleManager.connectAutomatically();
+        startStatusPolling();
+    }
+
+    /** Connects to the keyboard the user picked in the chooser. */
+    public void connectToKeyboard(String address) {
+        manuallyDisconnected = false;
+        problemPolicy.userRetried();
+        deviceStatus.setScanning(true);
+        bleManager.connectTo(address);
+        startStatusPolling();
+    }
+
+    private void adoptLegacySavedKeyboard(LegacyDriverCheck.Found legacy) {
+        try {
+            SavedKeyboardStore store = SavedKeyboardStore.preferences();
+            if (store.load().isEmpty()) {
+                LegacyDriverCheck.savedKeyboard(legacy).ifPresent(keyboard -> {
+                    store.save(keyboard);
+                    logger.info("Adopted the old driver's saved keyboard {}", keyboard.address());
+                });
+            }
+        } catch (RuntimeException ignored) {
+            // Only a hint for the first scan.
+        }
     }
 
     public BleManager getBleManager() {
@@ -325,20 +499,14 @@ public class StudioController {
             return;
         }
         if (connectionError.equals(studioState.syncStatusProperty().get())) {
-            studioState.syncStatusProperty().set(localize("设备已通过 BLE 连接。"));
+            studioState.syncStatusProperty().set(languageManager.getString("connection-problem.resolved"));
         }
         lastConnectionError = null;
     }
 
-    private static boolean isTransientConnectionError(String message) {
-        if (message == null) {
-            return false;
-        }
-        return message.contains("BLE bridge") || message.contains(localize("BLE 桥"));
-    }
-
     public void userConnect() {
         manuallyDisconnected = false;
+        problemPolicy.userRetried();
         logger.info("用户请求连接 - simulateBle: {}", simulateBle);
         if (simulateBle) {
             logger.info("使用模拟模式，直接设置为已连接");

@@ -9,8 +9,6 @@ import com.example.ahakey.model.DeviceStatus;
 import com.example.ahakey.model.StudioState;
 import com.example.ahakey.service.AgentManager;
 import com.example.ahakey.service.HookInstaller;
-import com.example.ahakey.service.BleBridgeProcessOwner;
-import com.example.ahakey.service.BleDriverLocator;
 import com.example.ahakey.localvoice.LocalVoiceFeature;
 import com.example.ahakey.service.VoiceInputManager;
 import com.example.ahakey.util.Icons;
@@ -82,10 +80,8 @@ public class TopBar extends VBox {
         new javafx.beans.property.SimpleStringProperty("");
     private FloatingVoiceNotification floatingNotification;  // 浮动通知窗口
     
-    // BLE按钮长按相关
-    private volatile boolean bleButtonPressed = false;
-    private volatile boolean bleLongPressTriggered = false;
-    private Thread bleLongPressThread;
+    /** Opens the connection problem window; set by the main window after it is shown. */
+    private ConnectionProblemPresenter connectionPresenter;
 
     public TopBar(StudioController controller, DeviceStatus deviceStatus,
                   StudioState studioState, AgentManager agentManager) {
@@ -290,7 +286,7 @@ public class TopBar extends VBox {
         HBox titleBox = new HBox(8);
         titleBox.getChildren().addAll(titleIcon, titleLabel);
 
-        // 连接状态块兼作 BLE 驱动入口：点击打开/置前驱动，长按 5 秒停止（原 BLE 驱动按钮）。
+        // Connection block: click to connect, or to see why the keyboard is not connected.
         InfoPill connectionPill = new InfoPill(
             Bindings.createStringBinding(
                 () -> controller.isEffectivelyConnected() ? languageManager.getString("status.connected")
@@ -299,9 +295,10 @@ public class TopBar extends VBox {
                 deviceStatus.isScanningProperty()
             ),
             Bindings.createStringBinding(
-                () -> controller.isEffectivelyConnected() ? deviceStatus.getDeviceName() : languageManager.getString("status.waiting-device"),
+                this::connectionSubtitle,
                 deviceStatus.isConnectedProperty(),
-                deviceStatus.deviceNameProperty()
+                deviceStatus.deviceNameProperty(),
+                controller.connectionProblemProperty()
             ),
             Bindings.createObjectBinding(
                 () -> connectionAccent(controller.isEffectivelyConnected(), deviceStatus.isScanning()),
@@ -310,10 +307,14 @@ public class TopBar extends VBox {
             )
         );
         connectionPill.getStyleClass().add("info-pill-clickable");
-        Tooltip.install(connectionPill, new Tooltip(text("status.ble-driver-hint")));
+        Tooltip.install(connectionPill, new Tooltip(text("status.connection-hint")));
         connectionPill.setAccessibleRole(javafx.scene.AccessibleRole.BUTTON);
-        connectionPill.setAccessibleText(languageManager.getString("button.ble-driver"));
-        setupBleButtonLongPress(connectionPill);
+        connectionPill.setAccessibleText(languageManager.getString("button.connection-status"));
+        connectionPill.setOnMouseClicked(event -> {
+            if (event.getButton() == javafx.scene.input.MouseButton.PRIMARY) {
+                handleConnectionPillClick();
+            }
+        });
 
         HBox infoPills = new HBox(10);
         infoPills.getChildren().addAll(
@@ -499,7 +500,7 @@ public class TopBar extends VBox {
         actionButtons.setAlignment(Pos.CENTER_LEFT);
         actionButtons.getChildren().addAll(connectButton);
 
-        // 布局以轻量版为准：所有控件在一行。AhaType 和语音控件位于 BLE 驱动之后，
+        // 布局以轻量版为准：所有控件在一行。AhaType 和语音控件位于连接状态之后，
         // 只有在设置中开启本地语音后才显示，默认形态与轻量版完全一致。
         // 导航栏只保留 AhaType 状态和总开关；语音输入随开关自动启动/停止，
         // 运行状态和错误显示在 AhaType 第二行。
@@ -538,174 +539,33 @@ public class TopBar extends VBox {
         getChildren().add(scrollWrapper);
         updateVoiceButtonState();
     }
-    
-    /** BLE bridge process/window lifecycle is owned by BleBridgeProcessOwner. */
-    private volatile boolean bleButtonProcessing = false;
-    private volatile long lastBleButtonClickTime = 0;
-    private static final long BLE_BUTTON_CLICK_DELAY_MS = 2000;
-    private static final int BLE_BRIDGE_PORT = 9000;
-    private static final long BLE_BRIDGE_READY_TIMEOUT_MS = 5000;
-    
-    private void handleBleButtonClick() {
-        long now = System.currentTimeMillis();
-        
-        if (now - lastBleButtonClickTime < BLE_BUTTON_CLICK_DELAY_MS) {
+
+    /** Set by the main window once it is shown; the connection block opens problems through it. */
+    public void setConnectionProblemPresenter(ConnectionProblemPresenter presenter) {
+        this.connectionPresenter = presenter;
+    }
+
+    /** Second line of the connection block: keyboard name, current problem, or waiting. */
+    private String connectionSubtitle() {
+        if (controller.isEffectivelyConnected()) {
+            return deviceStatus.getDeviceName();
+        }
+        var problem = controller.connectionProblemProperty().get();
+        return problem != null ? controller.problemTitle(problem)
+            : languageManager.getString("status.waiting-device");
+    }
+
+    /** Shows the current connection problem, or starts connecting when there is none. */
+    private void handleConnectionPillClick() {
+        ConnectionProblemPresenter presenter = connectionPresenter;
+        if (presenter != null && presenter.showCurrentProblem()) {
             return;
         }
-        
-        if (bleButtonProcessing) {
-            return;
-        }
-        
-        lastBleButtonClickTime = now;
-        bleButtonProcessing = true;
-        
-        new Thread(() -> {
-            try {
-                BleDriverLocator.Resolution resolution = BleDriverLocator.resolve();
-                Path executable = resolution.selected().orElse(null);
-                if (executable == null) {
-                    Platform.runLater(() -> showAlert(
-                        languageManager.getString("dialog.ble-driver-title"),
-                        resolution.diagnosticMessage()));
-                    return;
-                }
-
-                // Adopt an exact path match before starting anything. This makes the
-                // second click a pure foreground operation and avoids a second 9000
-                // listener. It also adopts a manually started bridge for shutdown.
-                if (BleBridgeProcessOwner.activateOrAdopt(executable)) return;
-                launchBleDriver(executable);
-            } finally {
-                bleButtonProcessing = false;
-            }
-        }, "ble-button-handler").start();
-    }
-
-    /**
-     * 设置 BLE 按钮长按功能。长按只停止当前精确匹配且已拥有/收养的实例，
-     * 不再按进程名全局 taskkill。
-     */
-    private void setupBleButtonLongPress(javafx.scene.Node bleButton) {
-        bleButton.setOnMousePressed(event -> {
-            bleButtonPressed = true;
-            bleLongPressTriggered = false;
-            
-            bleLongPressThread = new Thread(() -> {
-                try {
-                    Thread.sleep(5000);
-                    if (bleButtonPressed && !bleLongPressTriggered) {
-                        bleLongPressTriggered = true;
-                        stopManagedBleDriver();
-                    }
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                }
-            }, "ble-longpress");
-            bleLongPressThread.start();
-        });
-        
-        bleButton.setOnMouseReleased(event -> {
-            bleButtonPressed = false;
-            if (bleLongPressThread != null) {
-                bleLongPressThread.interrupt();
-                bleLongPressThread = null;
-            }
-            
-            if (!bleLongPressTriggered) {
-                handleBleButtonClick();
-            }
-        });
-        
-        bleButton.setOnMouseExited(event -> {
-            if (bleButtonPressed) {
-                bleButtonPressed = false;
-                if (bleLongPressThread != null) {
-                    bleLongPressThread.interrupt();
-                    bleLongPressThread = null;
-                }
-            }
-        });
-    }
-    
-    private void stopManagedBleDriver() {
-        new Thread(() -> {
-            BleDriverLocator.Resolution resolution = BleDriverLocator.resolve();
-            Path executable = resolution.selected().orElse(null);
-            if (executable == null
-                || (!BleBridgeProcessOwner.activateOrAdopt(executable)
-                    && !BleBridgeProcessOwner.findExactPid(executable).isPresent())) {
-                Platform.runLater(() -> showAlert(
-                    languageManager.getString("dialog.ble-driver-title"),
-                    executable == null
-                        ? resolution.diagnosticMessage()
-                        : languageManager.getString("dialog.ble-no-process")));
-                return;
-            }
-            boolean stopped = BleBridgeProcessOwner.stopOwned();
-            Platform.runLater(() -> {
-                String message = stopped
-                    ? languageManager.getString("dialog.ble-kill-success")
-                    : languageManager.getString("dialog.ble-kill-fail").replace("%d", "1");
-                showAlert(languageManager.getString("dialog.ble-driver-title"), message);
-            });
-        }, "ble-driver-stop").start();
-    }
-
-    private void launchBleDriver(Path executable) {
-        try {
-            ProcessBuilder builder = new ProcessBuilder(executable.toString(), "--show",
-                "--language=" + languageManager.getCurrentLanguage());
-            builder.directory(executable.getParent().toFile());
-            builder.redirectOutput(ProcessBuilder.Redirect.INHERIT);
-            builder.redirectError(ProcessBuilder.Redirect.INHERIT);
-            Process process = builder.start();
-            BleBridgeProcessOwner.register(process, executable);
-
-            new Thread(() -> {
-                try {
-                    if (!BleBridgeProcessOwner.waitForTcpPort(
-                        "127.0.0.1", BLE_BRIDGE_PORT, BLE_BRIDGE_READY_TIMEOUT_MS)) {
-                        BleBridgeProcessOwner.stopOwned();
-                        Platform.runLater(() -> showAlert(
-                            languageManager.getString("dialog.ble-driver-title"),
-                            String.format(languageManager.getString("dialog.ble-start-fail"),
-                                executable + localize(" (TCP 9000 未在 5 秒内就绪)"))));
-                        return;
-                    }
-                    // Bounded foreground retry; the bridge owns BLE discovery.
-                    for (int i = 0; i < 30 && process.isAlive(); i++) {
-                        if (BleBridgeProcessOwner.activateOwnedWindow()) return;
-                        Thread.sleep(100);
-                    }
-                    if (!process.isAlive()) {
-                        Platform.runLater(() -> showAlert(
-                            languageManager.getString("dialog.ble-driver-title"),
-                            String.format(languageManager.getString("dialog.ble-start-fail"), executable)));
-                    }
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                }
-            }, "ble-driver-foreground").start();
-        } catch (Exception exception) {
-            Platform.runLater(() -> showAlert(
-                languageManager.getString("dialog.ble-driver-title"),
-                String.format(languageManager.getString("dialog.ble-start-fail"),
-                    executable + ": " + exception.getMessage())));
+        if (!controller.isEffectivelyConnected()) {
+            controller.userConnect();
         }
     }
-    
-    /**
-     * 显示警告弹窗
-     */
-    private void showAlert(String title, String content) {
-        Alert alert = new Alert(Alert.AlertType.WARNING);
-        alert.setTitle(title);
-        alert.setHeaderText(null);
-        alert.setContentText(content);
-        alert.showAndWait();
-    }
-    
+
     /**
      * 切换语音服务状态（启动/停止）
      */

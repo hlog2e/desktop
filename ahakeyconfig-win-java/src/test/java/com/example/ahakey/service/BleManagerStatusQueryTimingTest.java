@@ -4,7 +4,6 @@ import com.example.ahakey.model.DeviceStatus;
 import com.example.ahakey.protocol.AhaKeyProtocol;
 import org.junit.jupiter.api.Test;
 
-import java.net.ServerSocket;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -20,11 +19,7 @@ class BleManagerStatusQueryTimingTest {
     @Test
     void replyThatArrivesBeforeTheWriteReturnsStillCounts() throws Exception {
         SlowWriteUsb usb = new SlowWriteUsb();
-        int unusedPort;
-        try (ServerSocket socket = new ServerSocket(0)) {
-            unusedPort = socket.getLocalPort();
-        }
-        BleManager manager = new BleManager("127.0.0.1", unusedPort, new Callback(), usb,
+        BleManager manager = new BleManager(new com.example.ahakey.ble.UnavailableBleLink(), new Callback(), usb,
             () -> true, 3000);
         try {
             manager.connect();

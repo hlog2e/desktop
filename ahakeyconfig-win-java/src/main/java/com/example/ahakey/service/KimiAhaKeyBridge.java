@@ -76,7 +76,7 @@ public class KimiAhaKeyBridge {
         executor = null;
     }
 
-    boolean isRunning() { return running; }
+    public boolean isRunning() { return running; }
 
     int getBoundPort() {
         return serverSocket == null ? -1 : serverSocket.getLocalPort();

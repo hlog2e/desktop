@@ -24,8 +24,8 @@ class BleManagerApprovalPathTest {
         BleManager manager = harness.manager();
         makeBleLinkAvailable(manager);
 
-        // Exact firmware 1.0 fields from the reported device. Unlike 0x82/0x83,
-        // the bridge must send the original 13-byte frame inside TCP type 0x81.
+        // Exact firmware 1.0 fields from the reported device, as the 13-byte
+        // frame the Bluetooth link delivers (encoded here as a 0x81 packet).
         for (int switchState = 0; switchState <= 1; switchState++) {
             QueryResult query = startApproval(manager, 1000);
             assertTrue(harness.awaitSends(switchState + 1));
@@ -388,7 +388,7 @@ class BleManagerApprovalPathTest {
     }
 
     private static void makeBleLinkAvailable(BleManager manager) {
-        manager.handlePacket(BleTcpPacket.BLE_STATUS_RESP, new byte[]{1});
+        manager.simulateBleLinkUpForTest("AhaKey BLE");
     }
 
     private static void awaitRecoveryComplete(BleManager manager) throws Exception {

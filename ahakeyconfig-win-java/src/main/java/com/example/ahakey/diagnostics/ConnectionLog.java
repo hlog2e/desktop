@@ -22,11 +22,12 @@ import java.util.function.Consumer;
 
 /**
  * Connection diagnostics for the BLE/USB path: app log lines, raw frames sent to and
- * received from the keyboard, and the BLE driver's own log. Kept in memory for the
- * connection log window and appended to a daily file so earlier sessions stay readable.
+ * received from the keyboard, and every step of the in-process Bluetooth link
+ * ({@code ahakey_ble.dll}). Kept in memory for the connection log window and appended
+ * to a daily file so earlier sessions stay readable.
  */
 public final class ConnectionLog {
-    public enum Source { APP, BRIDGE, TX, RX }
+    public enum Source { APP, BLUETOOTH, TX, RX }
     public enum Level { DEBUG, INFO, WARN, ERROR }
 
     public record Entry(Instant time, Source source, Level level, String transport,
@@ -50,12 +51,11 @@ public final class ConnectionLog {
 
     public static ConnectionLog get() { return INSTANCE; }
 
-    /** Starts the logback capture and the BLE driver log tail once per process. */
+    /** Starts the logback capture and the daily file once per process. */
     public static synchronized void start() {
         if (INSTANCE.started) return;
         INSTANCE.started = true;
         LogbackCapture.install();
-        BridgeLogTailer.start();
     }
 
     public static void setStatusProvider(java.util.function.Supplier<String> provider) {
@@ -66,7 +66,7 @@ public final class ConnectionLog {
         try { return statusProvider.get(); } catch (RuntimeException e) { return ""; }
     }
 
-    /** Folder of the daily connection log files (shared with the BLE driver). */
+    /** Folder of the daily connection log files. */
     public static Path logDirectory() {
         String localAppData = System.getenv("LOCALAPPDATA");
         Path base = localAppData != null && !localAppData.isBlank()
@@ -91,6 +91,19 @@ public final class ConnectionLog {
 
     public static void event(Level level, String message) {
         INSTANCE.add(new Entry(Instant.now(), Source.APP, level, "", message, null));
+    }
+
+    /** A step, result or message from the native Bluetooth link. */
+    public static void bluetooth(Level level, String message) {
+        INSTANCE.add(new Entry(Instant.now(), Source.BLUETOOTH, level, "BLE", message, null));
+    }
+
+    /** The newest {@code count} entries, oldest first, for problem reports. */
+    public List<Entry> recent(int count) {
+        synchronized (entries) {
+            List<Entry> all = new ArrayList<>(entries);
+            return all.subList(Math.max(0, all.size() - count), all.size());
+        }
     }
 
     void add(Entry entry) {
@@ -126,8 +139,7 @@ public final class ConnectionLog {
     }
 
     private void writeToFile(Entry entry) {
-        // The BLE driver writes its own file; repeating its lines here would double them.
-        if (entry.source() == Source.BRIDGE || !started) return;
+        if (!started) return;
         try {
             LocalDate today = LocalDate.now();
             if (writer == null || !today.equals(writerDate)) {

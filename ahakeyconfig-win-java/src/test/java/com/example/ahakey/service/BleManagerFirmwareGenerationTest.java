@@ -6,7 +6,6 @@ import com.example.ahakey.protocol.AhaKeyResponseParser;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
-import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -141,11 +140,7 @@ class BleManagerFirmwareGenerationTest {
     }
 
     private static BleManager connect(FakeUsb usb) throws Exception {
-        int unusedPort;
-        try (ServerSocket socket = new ServerSocket(0)) {
-            unusedPort = socket.getLocalPort();
-        }
-        BleManager manager = new BleManager("127.0.0.1", unusedPort, new Callback(), usb,
+        BleManager manager = new BleManager(new com.example.ahakey.ble.UnavailableBleLink(), new Callback(), usb,
             () -> true, 3000);
         manager.connect();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);

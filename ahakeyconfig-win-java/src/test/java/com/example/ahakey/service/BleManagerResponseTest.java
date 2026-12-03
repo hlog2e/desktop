@@ -10,14 +10,14 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 class BleManagerResponseTest {
     @Test
-    void cachedDeviceInfoCannotReconnectAnOfflineBleDevice() {
-        assertFalse(BleManager.shouldAcceptDeviceInfo(false, false, "NONE"));
-        assertFalse(BleManager.shouldAcceptDeviceInfo(false, true, "BLE"));
-    }
-
-    @Test
-    void usbDeviceInfoDoesNotDependOnBleStatus() {
-        assertTrue(BleManager.shouldAcceptDeviceInfo(true, false, "NONE"));
+    void reconnectPausesGrowFromTwoToThirtySeconds() {
+        assertEquals(2_000, BleManager.recoveryBackoffMillis(0));
+        assertEquals(2_000, BleManager.recoveryBackoffMillis(1));
+        assertEquals(4_000, BleManager.recoveryBackoffMillis(2));
+        assertEquals(8_000, BleManager.recoveryBackoffMillis(3));
+        assertEquals(16_000, BleManager.recoveryBackoffMillis(4));
+        assertEquals(30_000, BleManager.recoveryBackoffMillis(5));
+        assertEquals(30_000, BleManager.recoveryBackoffMillis(50));
     }
 
     @Test

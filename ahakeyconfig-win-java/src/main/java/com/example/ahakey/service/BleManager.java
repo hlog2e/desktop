@@ -2,6 +2,12 @@ package com.example.ahakey.service;
 
 import static com.example.ahakey.util.LanguageManager.localize;
 
+import com.example.ahakey.ble.BleLink;
+import com.example.ahakey.ble.ConnectionProblem;
+import com.example.ahakey.ble.KeyboardCandidate;
+import com.example.ahakey.ble.NativeBleLink;
+import com.example.ahakey.ble.ProblemCode;
+import com.example.ahakey.diagnostics.ConnectionLog;
 import com.example.ahakey.firmware.FirmwareCapabilities;
 import com.example.ahakey.model.DeviceStatus;
 import com.example.ahakey.protocol.AhaKeyProtocol;
@@ -11,14 +17,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.InetSocketAddress;
-import java.net.Socket;
+import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
@@ -27,8 +31,6 @@ import java.util.function.BooleanSupplier;
 
 public class BleManager {
     private static final Logger logger = LoggerFactory.getLogger(BleManager.class);
-    private static final String DEFAULT_HOST = "127.0.0.1";
-    private static final int DEFAULT_PORT = 9000;
     private static final long RESPONSE_TIMEOUT_MS = 15000;
     /** Tests only: shortens response waits; 0 means the normal timeout. */
     private static volatile long responseTimeoutOverrideMs;
@@ -39,16 +41,25 @@ public class BleManager {
     private static final long STATUS_POLL_TIMEOUT_MS = 750;
     private static final long USB_READY_TIMEOUT_MS = 1500;
     private static final long RECOVERY_BACKOFF_MS = 2_000;
+    private static final long MAX_RECOVERY_BACKOFF_MS = 30_000;
+    /** A new Bluetooth link must deliver a status frame within this time. */
+    private static final long FIRST_STATUS_TIMEOUT_MS = 3_000;
 
-    private final String host;
-    private final int port;
+    private final BleLink bleLink;
     private final BleCallback callback;
 
-    private Socket socket;
-    private OutputStream outputStream;
-    private InputStream inputStream;
-    private Thread readerThread;
+    /** Receiver id of the open Bluetooth session, 0 when none. */
     private volatile long bleReceiver;
+    /** True from a successful {@link BleLink#connect} until the link drops or is closed. */
+    private volatile boolean bleSessionOpen;
+    /** Last AI state frame (0x90), sent again after a reconnect like the old driver did. */
+    private volatile byte[] lastAiStateFrame;
+    private final AtomicBoolean userRequestedConnect = new AtomicBoolean();
+    private volatile String preferredKeyboardAddress;
+    private final AtomicInteger consecutiveConnectFailures = new AtomicInteger();
+    private volatile ConnectionProblem lastProblem;
+    private final Object recoveryWake = new Object();
+    private volatile boolean recoveryWakeRequested;
     private final UsbHidTransport usbTransport;
     private final BooleanSupplier usbPresent;
     private final long usbReadyTimeoutMillis;
@@ -86,8 +97,8 @@ public class BleManager {
     private volatile boolean userDisconnecting;
     private volatile boolean recoveringTransport;
     private volatile boolean shuttingDown;
-    private volatile boolean bridgeBleConnected;
-    private volatile String bridgeDeviceName = "";
+    private volatile boolean bleLinkConnected;
+    private volatile String bleDeviceName = "";
     private DeviceStatus cachedStatus = new DeviceStatus();
     private volatile long lastStatusUpdateTime = 0;  // 最后一次状态更新时间
     /** Monotonic generation of accepted physical status frames. */
@@ -124,6 +135,24 @@ public class BleManager {
         void onDisconnected();
         void onStatusReceived(DeviceStatus status);
         void onError(String message);
+
+        /**
+         * The keyboard could not be connected, or the link dropped.
+         *
+         * @param userInitiated       true when the user pressed Connect for this attempt
+         * @param consecutiveFailures failed attempts in a row, including this one
+         */
+        default void onConnectionProblem(ConnectionProblem problem, boolean userInitiated,
+                                         int consecutiveFailures) {}
+
+        /** The keyboard is connected again; any earlier problem is resolved. */
+        default void onConnectionProblemResolved() {}
+
+        /** Several keyboards are in range and none is the saved one. */
+        default void onKeyboardChoiceNeeded(List<KeyboardCandidate> candidates, boolean userInitiated) {}
+
+        /** Connected to the saved keyboard under a new Bluetooth address. */
+        default void onKeyboardAddressChanged(String previousAddress, KeyboardCandidate keyboard) {}
     }
 
     public void setModeChangeListener(java.util.function.IntConsumer listener) {
@@ -140,19 +169,18 @@ public class BleManager {
     }
 
     public BleManager(BleCallback callback) {
-        this(DEFAULT_HOST, DEFAULT_PORT, callback);
+        this(NativeBleLink.createDefault(), callback);
     }
 
-    public BleManager(String host, int port, BleCallback callback) {
-        this(host, port, callback, new UsbHidTransport(),
+    public BleManager(BleLink bleLink, BleCallback callback) {
+        this(bleLink, callback, new UsbHidTransport(),
             UsbHidTransport::isPresent, USB_READY_TIMEOUT_MS);
     }
 
-    BleManager(String host, int port, BleCallback callback,
+    BleManager(BleLink bleLink, BleCallback callback,
                UsbHidTransport usbTransport, BooleanSupplier usbPresent,
                long usbReadyTimeoutMillis) {
-        this.host = host;
-        this.port = port;
+        this.bleLink = bleLink;
         this.callback = callback;
         this.usbTransport = usbTransport;
         this.usbPresent = usbPresent;
@@ -160,19 +188,33 @@ public class BleManager {
         this.statusQuerySender = this::sendPhysicalStatusQuery;
         this.recoveryAction = this::rebuildTransportSession;
         this.recoveryExecutor = newRecoveryExecutor();
+        bleLink.setListener(new BleLink.Listener() {
+            @Override public void onNotify(byte[] frame) {
+                long receiver = bleReceiver;
+                if (receiver > 0 && bleSessionOpen) {
+                    handlePacketFromReceiver(BleTcpPacket.BLE_NOTIFY, frame, receiver);
+                }
+            }
+
+            @Override public void onLinkDown(String reason, String detail) {
+                handleBleLinkDown(reason, detail);
+            }
+        });
         if (System.getProperty("os.name", "").startsWith("Windows")) {
-            com.example.ahakey.diagnostics.ConnectionLog.start();
-            com.example.ahakey.diagnostics.ConnectionLog.setStatusProvider(this::connectionSummary);
+            ConnectionLog.start();
+            ConnectionLog.setStatusProvider(this::connectionSummary);
         }
     }
 
     /** One-line state for the connection log window. */
     public String connectionSummary() {
-        String transport = isUsbConnected() ? "USB" : isBleBridgeSessionActive() ? "BLE 드라이버" : "없음";
+        String transport = isUsbConnected() ? "USB" : isBleSessionActive() ? "블루투스" : "없음";
         StringBuilder text = new StringBuilder("연결 방식: ").append(transport);
-        text.append("  ·  BLE 드라이버: ").append(isConnected && socket != null ? "연결됨" : "연결 안 됨");
+        text.append("  ·  블루투스: ").append(bleLink.isLinkUp() ? "연결됨" : "연결 안 됨");
         text.append("  ·  키보드: ").append(cachedStatus.isConnected() ? "연결됨" : "연결 안 됨");
-        if (bridgeDeviceName != null && !bridgeDeviceName.isBlank()) text.append(" (").append(bridgeDeviceName).append(')');
+        if (bleDeviceName != null && !bleDeviceName.isBlank()) text.append(" (").append(bleDeviceName).append(')');
+        ConnectionProblem problem = lastProblem;
+        if (problem != null && !cachedStatus.isConnected()) text.append("  ·  마지막 문제: ").append(problem.summary());
         if (cachedStatus.getBatteryLevel() >= 0) text.append("  ·  배터리: ").append(cachedStatus.getBatteryLevel()).append('%');
         long last = getLastStatusUpdateTime();
         if (last > 0) text.append("  ·  마지막 상태 응답: ").append((System.currentTimeMillis() - last) / 1000).append("초 전");
@@ -192,8 +234,7 @@ public class BleManager {
         Runnable recoveryAction,
         Executor recoveryExecutor
     ) {
-        this.host = DEFAULT_HOST;
-        this.port = DEFAULT_PORT;
+        this.bleLink = new com.example.ahakey.ble.UnavailableBleLink();
         this.callback = callback;
         this.usbTransport = new UsbHidTransport();
         this.usbPresent = UsbHidTransport::isPresent;
@@ -211,29 +252,45 @@ public class BleManager {
         });
     }
 
-    public static BleManager fromEnvironment(BleCallback callback) {
-        String h = System.getenv("AHAKEY_BLE_HOST");
-        String p = System.getenv("AHAKEY_BLE_PORT");
-        int port = DEFAULT_PORT;
-        if (p != null && !p.isBlank()) {
-            try {
-                port = Integer.parseInt(p.trim());
-            } catch (NumberFormatException ignored) {
-            }
-        }
-        return new BleManager(h != null && !h.isBlank() ? h.trim() : DEFAULT_HOST, port, callback);
+    /** Connect pressed by the user: failures are shown right away. */
+    public void connect() {
+        connect(null, true);
     }
 
-    public void connect() {
+    /** Connects to the keyboard the user picked in the chooser. */
+    public void connectTo(String address) {
+        connect(address, true);
+    }
+
+    /** Connects without user action (app start); only problems needing the user are shown. */
+    public void connectAutomatically() {
+        connect(null, false);
+    }
+
+    private void connect(String address, boolean userInitiated) {
         if (shuttingDown) {
             return;
         }
         userDisconnecting = false;
-        // Reusing an active transport avoids closing the TCP bridge while the
+        if (address != null) {
+            preferredKeyboardAddress = address;
+        }
+        if (userInitiated) {
+            userRequestedConnect.set(true);
+        }
+        if (recoveryInFlight.get() || recoveryPending.get()) {
+            // A reconnect is already scheduled; run it now instead of starting
+            // a second, overlapping attempt.
+            wakeRecovery();
+            return;
+        }
+        // Reusing an active transport avoids dropping the link while the
         // status poller is still using it. A repeated Connect click therefore
         // refreshes the current session instead of creating a disconnect gap.
         if (isTransportSessionActive()) {
             logger.info("[BLE] Transport session already active; refreshing status");
+            userRequestedConnect.set(false);
+            preferredKeyboardAddress = null;
             Thread refresh = new Thread(this::queryStatus, "connect-status-refresh");
             refresh.setDaemon(true);
             refresh.start();
@@ -255,7 +312,14 @@ public class BleManager {
         }
         isScanning = true;
         
-        new Thread(() -> openPreferredTransport(startTime), "device-connect").start();
+        new Thread(() -> {
+            if (!openPreferredTransport(startTime) && !userDisconnecting && !shuttingDown) {
+                // Keep trying in the background with growing pauses, like the
+                // macOS app: the keyboard may simply be off or out of range.
+                recoveryPending.set(true);
+                scheduleTransportRecoveryIfRequired();
+            }
+        }, "device-connect").start();
     }
 
     private boolean openPreferredTransport(long startTime) {
@@ -264,59 +328,147 @@ public class BleManager {
             isScanning = false;
             return false;
         }
-        closeTcpOnly();
+        closeBleOnly();
         if (tryConnectUsb()) {
             logger.info("[BLE] USB连接成功，总耗时={}ms", System.currentTimeMillis() - startTime);
-            com.example.ahakey.diagnostics.ConnectionLog.event(com.example.ahakey.diagnostics.ConnectionLog.Level.INFO, "USB로 키보드에 연결했어요.");
+            ConnectionLog.event(ConnectionLog.Level.INFO, "USB로 키보드에 연결했어요.");
+            onConnectSucceeded();
             return true;
         }
-        logger.info("[BLE] Start connecting BLE bridge - {}:{}", host, port);
+        boolean userInitiated = userRequestedConnect.getAndSet(false);
+        String preferred = preferredKeyboardAddress;
+        preferredKeyboardAddress = null;
+        isScanning = true;
+        BleLink.ConnectResult result;
         try {
-            Socket newSocket = new Socket();
-            newSocket.connect(new InetSocketAddress(host, port), 5000);
-            newSocket.setTcpNoDelay(true);
-            if (userDisconnecting || shuttingDown) {
-                newSocket.close();
-                isScanning = false;
-                return false;
-            }
-            socket = newSocket;
-            outputStream = socket.getOutputStream();
-            inputStream = socket.getInputStream();
+            result = bleLink.connect(new BleLink.ConnectRequest(preferred, userInitiated));
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            isScanning = false;
+            return false;
+        } catch (RuntimeException unexpected) {
+            logger.warn("[BLE] Bluetooth connect failed unexpectedly", unexpected);
+            result = new BleLink.Failed(ConnectionProblem.of(ProblemCode.INTERNAL,
+                unexpected.getClass().getSimpleName() + ": " + unexpected.getMessage()));
+        }
+        if (userDisconnecting || shuttingDown) {
+            bleLink.disconnect();
+            isScanning = false;
+            return false;
+        }
+        if (result instanceof BleLink.Connected connected) {
             isConnected = true;
             isScanning = false;
             cachedStatus.setConnected(false);
-            cachedStatus.setDeviceName("Waiting for device");
+            cachedStatus.setDeviceName("");
             cachedStatus.setBatteryLevel(-1);
             cachedStatus.setTransport("NONE");
             long receiver = beginTransportSession();
             bleReceiver = receiver;
-            logger.info("[BLE] BLE bridge connected - {}:{}", host, port);
-            com.example.ahakey.diagnostics.ConnectionLog.event(com.example.ahakey.diagnostics.ConnectionLog.Level.INFO, "BLE 드라이버에 연결했어요 (" + host + ":" + port + ").");
-            startReader(receiver);
-            queryBridgeDeviceInfo();
-            logger.info("[BLE] === 连接完成，总耗时={}ms ===",
-                System.currentTimeMillis() - startTime);
+            bleSessionOpen = true;
+            onBleLinkUp(connected.keyboard().displayName());
+            logger.info("[BLE] Bluetooth link up: {} [{}], 总耗时={}ms", connected.keyboard().displayName(),
+                connected.keyboard().address(), System.currentTimeMillis() - startTime);
+            ConnectionLog.event(ConnectionLog.Level.INFO, "블루투스로 키보드에 연결했어요: "
+                + connected.keyboard().displayName() + " [" + connected.keyboard().address() + "]");
+            if (connected.previousAddress() != null) {
+                callback.onKeyboardAddressChanged(connected.previousAddress(), connected.keyboard());
+            }
+            awaitFirstBleStatus(receiver);
             return true;
-        } catch (IOException e) {
-            isScanning = false;
-            isConnected = false;
-            cachedStatus.setConnected(false);
-            invalidateApprovalState();
-            logger.warn("[BLE] BLE bridge connect failed - {}:{}: {}, 总耗时={}ms",
-                host, port, e.getMessage(), System.currentTimeMillis() - startTime);
-            com.example.ahakey.diagnostics.ConnectionLog.event(com.example.ahakey.diagnostics.ConnectionLog.Level.WARN, "BLE 드라이버에 연결하지 못했어요 (" + host + ":" + port
-                + "): " + e.getMessage() + ". BLE 드라이버가 켜져 있는지 확인하세요.");
-            callback.onError("BLE bridge connect failed (" + host + ":" + port + "): "
-                + e.getMessage());
-            return false;
+        }
+        isScanning = false;
+        isConnected = false;
+        cachedStatus.setConnected(false);
+        invalidateApprovalState();
+        int failures = consecutiveConnectFailures.incrementAndGet();
+        if (result instanceof BleLink.NeedsChoice choice) {
+            ConnectionProblem problem = ConnectionProblem.of(ProblemCode.MULTIPLE_KEYBOARDS,
+                choice.candidates().size() + " keyboards in range");
+            lastProblem = problem;
+            callback.onKeyboardChoiceNeeded(choice.candidates(), userInitiated);
+            callback.onConnectionProblem(problem, userInitiated, failures);
+        } else if (result instanceof BleLink.Failed failed) {
+            lastProblem = failed.problem();
+            logger.warn("[BLE] Bluetooth connect failed: {}", failed.problem().summary());
+            callback.onConnectionProblem(failed.problem(), userInitiated, failures);
+        }
+        callback.onStatusReceived(cachedStatus);
+        return false;
+    }
+
+    private void onConnectSucceeded() {
+        consecutiveConnectFailures.set(0);
+        if (lastProblem != null) {
+            lastProblem = null;
+            callback.onConnectionProblemResolved();
         }
     }
-    
+
+    /**
+     * Asks a new Bluetooth link for its status, like the old driver did right
+     * after connecting, and replays the last AI state. Without a status frame
+     * in {@link #FIRST_STATUS_TIMEOUT_MS} the link is useless: report it and
+     * rebuild through the normal recovery path.
+     */
+    private void awaitFirstBleStatus(long receiver) {
+        Thread probe = new Thread(() -> {
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(FIRST_STATUS_TIMEOUT_MS);
+            int queries = 0;
+            while (System.nanoTime() < deadline && receiver == activeReceiver
+                && bleSessionOpen && !userDisconnecting && !shuttingDown) {
+                if (lastStatusUpdateTime > 0 && cachedStatus.isConnected()) {
+                    onConnectSucceeded();
+                    byte[] aiState = lastAiStateFrame;
+                    if (aiState != null) {
+                        try {
+                            writeBle(aiState, false);
+                        } catch (IOException replayFailed) {
+                            logger.debug("AI state replay failed: {}", replayFailed.getMessage());
+                        }
+                    }
+                    return;
+                }
+                if (queries == 0 || (queries == 1
+                    && deadline - System.nanoTime() < TimeUnit.MILLISECONDS.toNanos(FIRST_STATUS_TIMEOUT_MS / 2))) {
+                    queries++;
+                    try {
+                        writeBle(AhaKeyProtocol.queryDeviceStatus(), false);
+                    } catch (IOException writeFailed) {
+                        logger.warn("[BLE] First status query failed: {}", writeFailed.getMessage());
+                    }
+                }
+                try {
+                    Thread.sleep(50);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+            if (receiver != activeReceiver || !bleSessionOpen || userDisconnecting || shuttingDown
+                || (lastStatusUpdateTime > 0 && cachedStatus.isConnected())) {
+                return;
+            }
+            ConnectionProblem problem = ConnectionProblem.of(ProblemCode.NO_STATUS_RESPONSE,
+                "no status frame within " + FIRST_STATUS_TIMEOUT_MS + " ms after connecting")
+                .withKeyboard(null, bleDeviceName);
+            lastProblem = problem;
+            ConnectionLog.event(ConnectionLog.Level.WARN,
+                "키보드가 연결 뒤 3초 안에 상태를 보내지 않아 다시 연결해요.");
+            callback.onConnectionProblem(problem, false, consecutiveConnectFailures.incrementAndGet());
+            recoveryPending.set(true);
+            scheduleTransportRecoveryIfRequired();
+        }, "ble-first-status");
+        probe.setDaemon(true);
+        probe.start();
+    }
+
     private int connectAttemptCount = 0;
     public void shutdown() {
         shuttingDown = true;
         disconnect();
+        wakeRecovery();
+        bleLink.close();
     }
 
     public void disconnect() {
@@ -324,7 +476,7 @@ public class BleManager {
         recoveryPending.set(false);
         long startTime = System.currentTimeMillis();
         logger.info("[BLE] === 开始断开连接 ===");
-        com.example.ahakey.diagnostics.ConnectionLog.event(com.example.ahakey.diagnostics.ConnectionLog.Level.INFO, "앱에서 연결을 끊었어요.");
+        ConnectionLog.event(ConnectionLog.Level.INFO, "앱에서 연결을 끊었어요.");
         
         // 第一步：立即标记断开状态，阻止新操作
         long phaseStart = System.currentTimeMillis();
@@ -358,13 +510,13 @@ public class BleManager {
             logger.error("[BLE] 步骤3失败: USB 关闭异常 - {}，耗时={}ms", e.getMessage(), System.currentTimeMillis() - phaseStart, e);
         }
         
-        // 第四步：关闭 TCP 连接
+        // 第四步：断开蓝牙
         phaseStart = System.currentTimeMillis();
         try {
-            closeTcpOnly();
-            logger.info("[BLE] 步骤4: TCP 连接已关闭，耗时={}ms", System.currentTimeMillis() - phaseStart);
+            closeBleOnly();
+            logger.info("[BLE] 步骤4: 蓝牙已断开，耗时={}ms", System.currentTimeMillis() - phaseStart);
         } catch (Exception e) {
-            logger.error("[BLE] 步骤4失败: TCP 关闭异常 - {}，耗时={}ms", e.getMessage(), System.currentTimeMillis() - phaseStart, e);
+            logger.error("[BLE] 步骤4失败: 蓝牙断开异常 - {}，耗时={}ms", e.getMessage(), System.currentTimeMillis() - phaseStart, e);
         }
         
         // 第五步：通知回调（最后执行，避免回调中访问正在清理的资源）
@@ -379,48 +531,28 @@ public class BleManager {
         logger.info("[BLE] === 断开连接完成，总耗时={}ms ===", System.currentTimeMillis() - startTime);
     }
 
-    private void closeTcpOnly() {
-        long startTime = System.currentTimeMillis();
-        logger.info("[BLE] closeTcpOnly 开始");
-        Thread closingReader = readerThread;
-        InputStream closingInput = inputStream;
-        OutputStream closingOutput = outputStream;
-        Socket closingSocket = socket;
-        readerThread = null;
-        inputStream = null;
-        outputStream = null;
-        socket = null;
+    /** Drops the Bluetooth session without touching USB. Never blocks. */
+    private void closeBleOnly() {
+        boolean wasOpen = bleSessionOpen;
+        bleSessionOpen = false;
         bleReceiver = 0;
-        try {
-            // Close the captured resources before joining so a synchronous
-            // read is reliably unblocked. A stale reader never observes a
-            // future session's streams.
-            if (closingSocket != null) closingSocket.close();
-            if (closingInput != null) closingInput.close();
-            if (closingOutput != null) closingOutput.close();
-        } catch (IOException e) {
-            logger.warn("[BLE] Close TCP connection failed: {}", e.getMessage());
+        bleLinkConnected = false;
+        bleDeviceName = "";
+        if (wasOpen || bleLink.isLinkUp()) {
+            bleLink.disconnect();
         }
-        if (closingReader != null && closingReader != Thread.currentThread()) {
-            closingReader.interrupt();
-            try {
-                closingReader.join(2000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }
-        
-        logger.info("[BLE] closeTcpOnly 完成，总耗时={}ms", System.currentTimeMillis() - startTime);
     }
 
     public void sendCommand(byte[] command) throws IOException {
         logger.debug("发送命令: {}", bytesToHex(command, Math.min(20, command.length)));
+        if (command.length > 2 && command[2] == AhaKeyProtocol.CMD_UPDATE_STATE) {
+            lastAiStateFrame = command.clone();
+        }
         if (ensureUsbConnected()) {
             sendOnCurrentSession(TransportKind.USB,
                 () -> usbTransport.sendCommand(command));
         } else {
-            sendOnCurrentSession(TransportKind.BLE,
-                () -> writePacket(BleTcpPacket.WRITE_COMMAND, command));
+            sendOnCurrentSession(TransportKind.BLE, () -> writeBle(command, false));
         }
     }
 
@@ -446,7 +578,7 @@ public class BleManager {
     private TransportSessionToken currentTransportToken(TransportKind expected)
             throws IOException {
         TransportKind actual = isUsbConnected() ? TransportKind.USB
-            : isBleBridgeSessionActive() ? TransportKind.BLE : TransportKind.NONE;
+            : isBleSessionActive() ? TransportKind.BLE : TransportKind.NONE;
         if (actual != expected) {
             throw new IOException("Expected " + expected + " transport but active transport is " + actual);
         }
@@ -469,7 +601,7 @@ public class BleManager {
         if (ensureUsbConnected()) {
             usbTransport.sendData(chunk);
         } else {
-            writePacket(BleTcpPacket.WRITE_DATA, chunk);
+            writeBle(chunk, true);
         }
     }
 
@@ -846,7 +978,7 @@ public class BleManager {
                 return true;
             }
             long writeStartedAt = System.nanoTime();
-            writePacket(BleTcpPacket.WRITE_COMMAND, AhaKeyProtocol.queryDeviceStatus());
+            writeBle(AhaKeyProtocol.queryDeviceStatus(), false);
             markPhysicalWrite.accept(writeStartedAt);
             return true;
         } catch (IOException e) {
@@ -1027,15 +1159,20 @@ public class BleManager {
         return usbTransport.isOpen() && usbReady;
     }
 
-    public boolean isBleBridgeSessionActive() {
-        return isConnected && outputStream != null
-            && socket != null && !socket.isClosed();
+    /** True while a Bluetooth session is open and its link is up. */
+    public boolean isBleSessionActive() {
+        return isConnected && bleSessionOpen && bleReceiver > 0 && bleLink.isLinkUp();
+    }
+
+    /** The last reason the keyboard could not be connected, or null when connected. */
+    public ConnectionProblem getLastProblem() {
+        return lastProblem;
     }
 
     /** True while either transport can still be polled for device changes. */
     public boolean isTransportSessionActive() {
         return isUsbConnected()
-            || isBleBridgeSessionActive();
+            || isBleSessionActive();
     }
 
     /**
@@ -1055,7 +1192,7 @@ public class BleManager {
         if (ensureUsbConnected()) {
             return "USB";
         }
-        if (isConnected && outputStream != null) {
+        if (isBleSessionActive()) {
             return "BLE";
         }
         throw new IOException("Device is not connected");
@@ -1193,29 +1330,28 @@ public class BleManager {
             return;
         }
         recoveryPending.set(true);
-        logger.warn("Scheduling transport recovery: unresolved physical status query; "
-                + "session={}, receiver={}, bridgeConnected={}, lastStatusUpdateTime={}, freshness={}",
-            activeSession, activeReceiver, bridgeBleConnected, lastStatusUpdateTime,
-            physicalStatusFreshness.diagnostics());
+        logger.warn("Scheduling transport recovery: session={}, receiver={}, bleLink={}, "
+                + "lastStatusUpdateTime={}, failures={}, freshness={}",
+            activeSession, activeReceiver, bleLinkConnected, lastStatusUpdateTime,
+            consecutiveConnectFailures.get(), physicalStatusFreshness.diagnostics());
         invalidateReceivers();
         invalidateApprovalState();
         recoveringTransport = true;
         cachedStatus.setConnected(false);
         cachedStatus.setTransport("NONE");
-        cachedStatus.setDeviceName("Recovering connection");
+        cachedStatus.setDeviceName("");
         cachedStatus.setBatteryLevel(-1);
         callback.onStatusReceived(cachedStatus);
-        // Release USB-only compatibility services (notably Java's Kimi 9000
-        // listener) before a BLE bridge reconnect attempts to reclaim them.
         callback.onDisconnected();
+        long backoffMillis = recoveryBackoffMillis(consecutiveConnectFailures.get());
         recoveryExecutor.execute(() -> {
             boolean recovered = false;
             try {
                 long elapsed = lastStarted == 0 ? Long.MAX_VALUE : now - lastStarted;
-                long backoffNanos = TimeUnit.MILLISECONDS.toNanos(RECOVERY_BACKOFF_MS);
+                long backoffNanos = TimeUnit.MILLISECONDS.toNanos(backoffMillis);
                 long delayNanos = elapsed >= backoffNanos ? 100_000_000L
                     : backoffNanos - elapsed;
-                TimeUnit.NANOSECONDS.sleep(delayNanos);
+                sleepUntilWoken(delayNanos);
                 if (!userDisconnecting && !shuttingDown) {
                     if (!requestLock.tryLock(RESPONSE_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
                         throw new IllegalStateException(
@@ -1247,16 +1383,42 @@ public class BleManager {
         });
     }
 
+    /** 2, 4, 8, 16 and then 30 seconds between reconnect attempts. */
+    static long recoveryBackoffMillis(int consecutiveFailures) {
+        int doublings = Math.min(5, Math.max(0, consecutiveFailures - 1));
+        return Math.min(MAX_RECOVERY_BACKOFF_MS, RECOVERY_BACKOFF_MS << doublings);
+    }
+
+    private void sleepUntilWoken(long delayNanos) throws InterruptedException {
+        long deadline = System.nanoTime() + delayNanos;
+        synchronized (recoveryWake) {
+            while (!recoveryWakeRequested) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) break;
+                TimeUnit.NANOSECONDS.timedWait(recoveryWake, remaining);
+            }
+            recoveryWakeRequested = false;
+        }
+    }
+
+    /** Ends the wait before a scheduled reconnect (user pressed Connect, or shutdown). */
+    private void wakeRecovery() {
+        synchronized (recoveryWake) {
+            recoveryWakeRequested = true;
+            recoveryWake.notifyAll();
+        }
+    }
+
     private void rebuildTransportSession() {
         if (userDisconnecting || shuttingDown) {
             return;
         }
-        logger.warn("Physical status response was lost; rebuilding transport session");
-        com.example.ahakey.diagnostics.ConnectionLog.event(com.example.ahakey.diagnostics.ConnectionLog.Level.WARN, "키보드가 상태 확인에 답하지 않아 연결을 다시 만들어요.");
+        logger.warn("Rebuilding transport session");
+        ConnectionLog.event(ConnectionLog.Level.WARN, "키보드에 다시 연결해요.");
         isConnected = false;
         isScanning = true;
         usbTransport.close();
-        closeTcpOnly();
+        closeBleOnly();
         if (!userDisconnecting && !shuttingDown) {
             if (!openPreferredTransport(System.currentTimeMillis())) {
                 throw new IllegalStateException("No USB or BLE transport could be rebuilt");
@@ -1264,16 +1426,6 @@ public class BleManager {
         } else {
             isScanning = false;
         }
-    }
-
-    static boolean shouldAcceptDeviceInfo(
-        boolean usbConnected,
-        boolean statusConnected,
-        String transport
-    ) {
-        // The bridge's DEVICE_INFO response is cached and does not prove that
-        // the keyboard or its HID input channel is currently alive.
-        return usbConnected;
     }
 
     static boolean isDeviceReadyForUi(boolean usbConnected, DeviceStatus status) {
@@ -1293,15 +1445,11 @@ public class BleManager {
             || status.isBleLinkConnected();
     }
 
-    private void queryBridgeDeviceInfo() {
-        if (isUsbConnected()) {
-            queryStatus();
-            return;
-        }
-        try {
-            writePacket(BleTcpPacket.QUERY_BLE_STATUS, null);
-        } catch (IOException ignored) {
-        }
+    /** After USB is unplugged, asks the kept Bluetooth session for a fresh status. */
+    private void refreshBleStatusAsync() {
+        Thread refresh = new Thread(this::queryStatus, "ble-status-after-usb");
+        refresh.setDaemon(true);
+        refresh.start();
     }
 
     private boolean tryConnectUsb() {
@@ -1345,7 +1493,7 @@ public class BleManager {
      */
     private boolean openAndVerifyUsb(String logMessage) throws Exception {
         usbReady = false;
-        TransportSessionToken fallback = isBleBridgeSessionActive()
+        TransportSessionToken fallback = isBleSessionActive()
             ? new TransportSessionToken(TransportKind.BLE, activeSession, activeReceiver)
             : null;
         long receiver = receiverSequence.incrementAndGet();
@@ -1389,7 +1537,7 @@ public class BleManager {
     private boolean tokenMatchesBleFallback(TransportSessionToken token) {
         return token != null && token.transport() == TransportKind.BLE
             && token.epoch() == activeSession && token.receiver() == activeReceiver
-            && isBleBridgeSessionActive() && !usbReady;
+            && isBleSessionActive() && !usbReady;
     }
 
     private void promoteUsbCandidate(long receiver, UsbCandidateStatus ready,
@@ -1433,17 +1581,17 @@ public class BleManager {
         }
         usbReady = false;
         logger.info("USB HID disconnected; preparing BLE fallback");
-        com.example.ahakey.diagnostics.ConnectionLog.event(com.example.ahakey.diagnostics.ConnectionLog.Level.WARN, "USB 연결이 끊겼어요. 블루투스로 바꿔 연결해요.");
+        ConnectionLog.event(ConnectionLog.Level.WARN, "USB 연결이 끊겼어요. 블루투스로 바꿔 연결해요.");
         cachedStatus.setConnected(false);
         cachedStatus.setTransport("NONE");
         cachedStatus.setDeviceName("");
         // Keep the BLE bridge alive while USB is preferred.  When USB is
         // removed, ask that existing session for its current device state
         // instead of tearing it down and creating a visible disconnect gap.
-        if (isConnected && outputStream != null && bleReceiver > 0) {
+        if (bleSessionOpen && bleReceiver > 0 && bleLink.isLinkUp()) {
             activateTransportSession(bleReceiver);
             callback.onStatusReceived(cachedStatus);
-            queryBridgeDeviceInfo();
+            refreshBleStatusAsync();
             return;
         }
 
@@ -1473,16 +1621,16 @@ public class BleManager {
         fallbackThread.setDaemon(true);
         fallbackThread.start();
     }
-    private void writePacket(byte type, byte[] data) throws IOException {
-        if (!isConnected || outputStream == null) {
+    /** Writes one frame over Bluetooth: 0x7343 for commands, 0x7341 for data. */
+    private void writeBle(byte[] data, boolean bulk) throws IOException {
+        if (!bleSessionOpen) {
             throw new IOException(localize("BLE 桥未连接"));
         }
-        int dataLen = data == null ? 0 : data.length;
-        logger.debug("发送 TCP 包: type=0x{}, len={}", Integer.toHexString(type & 0xFF), dataLen);
-        com.example.ahakey.diagnostics.ConnectionLog.tx("BLE", type, data);
-        synchronized (outputStream) {
-            outputStream.write(BleTcpPacket.encode(type, data));
-            outputStream.flush();
+        ConnectionLog.tx("BLE", bulk ? BleTcpPacket.WRITE_DATA : BleTcpPacket.WRITE_COMMAND, data);
+        if (bulk) {
+            bleLink.writeData(data);
+        } else {
+            bleLink.writeCommand(data);
         }
     }
 
@@ -1603,74 +1751,54 @@ public class BleManager {
         };
     }
 
-    private void startReader(long receiver) {
-        logger.info("[BLE] startReader 开始创建读取线程");
-        InputStream sessionInput = inputStream;
-        Thread sessionReader = new Thread(() -> {
-            logger.info("[BLE] readerThread 已启动");
-            byte[] header = new byte[3];
-            boolean unexpectedTransportLoss = false;
-            try {
-                while (sessionInput == inputStream
-                    && !Thread.currentThread().isInterrupted()) {
-                    if (!readFully(sessionInput, header, 3)) {
-                        logger.warn("[BLE] readerThread: 读取头部失败，连接可能已断开");
-                        unexpectedTransportLoss = true;
-                        break;
-                    }
-                    int len = (header[1] & 0xFF) | ((header[2] & 0xFF) << 8);
-                    byte[] body = len > 0 ? new byte[len] : new byte[0];
-                    if (len > 0 && !readFully(sessionInput, body, len)) {
-                        logger.warn("[BLE] readerThread: 读取数据失败，连接可能已断开");
-                        unexpectedTransportLoss = true;
-                        break;
-                    }
-                    handlePacketFromReceiver(header[0], body, receiver);
-                }
-            } catch (IOException e) {
-                logger.warn("[BLE] readerThread: 读取异常 - {}", e.getMessage());
-                unexpectedTransportLoss = true;
-                if (receiver == activeReceiver && isConnected) {
-                    callback.onError(localize("BLE 桥连接断开: ") + e.getMessage());
-                }
-            } finally {
-                logger.info("[BLE] readerThread: 线程退出，isConnected={}, isInterrupted={}", 
-                    isConnected, Thread.currentThread().isInterrupted());
-                if (unexpectedTransportLoss && receiver == activeReceiver
-                    && isConnected && Thread.currentThread() == readerThread) {
-                    handleBleTransportLost(receiver);
-                } else if (unexpectedTransportLoss && receiver == bleReceiver
-                    && isUsbConnected() && Thread.currentThread() == readerThread) {
-                    bridgeBleConnected = false;
-                    bridgeDeviceName = "";
-                    closeTcpOnly();
-                }
-            }
-        }, "ble-tcp-reader");
-        readerThread = sessionReader;
-        sessionReader.setDaemon(true);
-        sessionReader.start();
-        logger.info("[BLE] startReader: 读取线程已启动");
-    }
-
-    /** Internal transport-loss path; never marks an unexpected loss as user disconnect. */
-    private void handleBleTransportLost(long receiver) {
-        if (receiver != activeReceiver || Thread.currentThread() != readerThread
-            || userDisconnecting || shuttingDown) {
+    /** Called when the link was up and the keyboard dropped it. Same path as a lost transport. */
+    private void handleBleLinkDown(String reason, String detail) {
+        long receiver = bleReceiver;
+        boolean wasOpen = bleSessionOpen;
+        bleSessionOpen = false;
+        bleReceiver = 0;
+        bleLinkConnected = false;
+        bleDeviceName = "";
+        if (!wasOpen) {
             return;
         }
-        logger.warn("[BLE] reader transport lost; scheduling existing recovery");
-        com.example.ahakey.diagnostics.ConnectionLog.event(com.example.ahakey.diagnostics.ConnectionLog.Level.WARN, "BLE 드라이버와의 연결이 예상치 않게 끊겼어요. 다시 연결해요.");
+        logger.warn("[BLE] Bluetooth link dropped: {} {}", reason, detail == null ? "" : detail);
+        ConnectionLog.event(ConnectionLog.Level.WARN, "블루투스 연결이 끊겼어요. 다시 연결해요.");
+        if (isUsbConnected() || receiver != activeReceiver || userDisconnecting || shuttingDown) {
+            return;
+        }
         isConnected = false;
-        bridgeBleConnected = false;
-        bridgeDeviceName = "";
         cachedStatus.setConnected(false);
         cachedStatus.setTransport("NONE");
         cachedStatus.setDeviceName("");
         cachedStatus.setBatteryLevel(-1);
-        closeTcpOnly();
+        ConnectionProblem problem = ConnectionProblem.of(ProblemCode.LINK_LOST,
+            reason + (detail == null ? "" : ": " + detail));
+        lastProblem = problem;
+        callback.onConnectionProblem(problem, false, consecutiveConnectFailures.get());
         recoveryPending.set(true);
         scheduleTransportRecoveryIfRequired();
+    }
+
+    /** Tests only: behaves as if a Bluetooth link to {@code deviceName} just came up. */
+    void simulateBleLinkUpForTest(String deviceName) {
+        onBleLinkUp(deviceName);
+    }
+
+    /**
+     * A new Bluetooth link must prove readiness again with a fresh status
+     * frame; the previous session's firmware flags are never reused.
+     */
+    private void onBleLinkUp(String deviceName) {
+        boolean wasConnected = bleLinkConnected;
+        bleLinkConnected = true;
+        bleDeviceName = deviceName == null ? "" : deviceName;
+        if (!wasConnected) {
+            invalidateApprovalState();
+            cachedStatus.setConnectionReadinessKnown(false);
+            cachedStatus.setBleLinkConnected(false);
+            cachedStatus.setHidInputReady(false);
+        }
     }
 
     void handlePacket(byte type, byte[] data) {
@@ -1689,7 +1817,7 @@ public class BleManager {
         }
         return switch (token.transport()) {
             case USB -> isUsbConnected();
-            case BLE -> isBleBridgeSessionActive() && !isUsbConnected();
+            case BLE -> isBleSessionActive() && !isUsbConnected();
             case NONE -> false;
         };
     }
@@ -1731,7 +1859,7 @@ public class BleManager {
         long frameSession,
         TransportKind transportKind
     ) {
-        com.example.ahakey.diagnostics.ConnectionLog.rx(transportKind == TransportKind.USB ? "USB" : "BLE", type, data);
+        ConnectionLog.rx(transportKind == TransportKind.USB ? "USB" : "BLE", type, data);
         if (receiver != activeReceiver) {
             logger.debug("Ignoring frame from stale transport receiver {}", receiver);
             return;
@@ -1748,118 +1876,6 @@ public class BleManager {
             case BleTcpPacket.BLE_NOTIFY ->
                 onBleNotify(data, receivedAtNanos, frameSession, receiver,
                     transportKind);
-            case BleTcpPacket.DEVICE_INFO_RESP -> {
-                if (data != null && data.length >= 8) {
-                    int battery = data[0] & 0xFF;
-                    int workMode = data[4] & 0xFF;
-                    int switchState = data[6] & 0xFF;
-                    
-                    // 验证数据有效性
-                    boolean isValidBattery = battery >= 0 && battery <= 100;
-                    boolean isValidWorkMode = workMode >= 0 && workMode <= 3;
-                    
-                    logger.info("收到设备信息 - 电量: {}, 工作模式: {}, 拨杆: {}, 有效: {}", 
-                        battery, workMode, switchState, isValidBattery && isValidWorkMode);
-                    
-                    boolean usbConnected = isUsbConnected();
-                    if (!shouldAcceptDeviceInfo(
-                        usbConnected,
-                        cachedStatus.isConnected(),
-                        cachedStatus.getTransport()
-                    )) {
-                        logger.debug(
-                            "Ignoring cached device info because no live USB/BLE status is present"
-                        );
-                        return;
-                    }
-                    // 更新缓存状态
-                    cachedStatus.setBatteryLevel(battery);
-                    cachedStatus.setWorkMode(workMode);
-                    cachedStatus.setSwitchState(switchState);
-                    
-                    // 如果数据有效，确保标记为已连接
-                    if (usbConnected) {
-                        cachedStatus.setConnected(true);
-                        cachedStatus.setDeviceName("AhaKey USB");
-                        cachedStatus.setTransport("USB");
-                    }
-                    // DEVICE_INFO_RESP is bridge/cache metadata. It may update
-                    // the UI, but it never proves approval freshness.
-                    
-                    callback.onStatusReceived(cachedStatus);
-                }
-            }
-            case BleTcpPacket.BLE_STATUS_RESP -> {
-                if (data != null && data.length > 0) {
-                    // 解析BLE状态响应（参考Python的parse_status_response）
-                    // 格式: [connected:1][name_len:1][name:N][mac_len:1][mac:N][is_target:1]
-                    boolean bleConnected = (data[0] & 0xFF) == 1;
-                    String deviceName = "";
-                    
-                    if (data.length >= 3) {
-                        int nameLen = data[1] & 0xFF;
-                        if (nameLen > 0 && data.length >= 2 + nameLen) {
-                            deviceName = new String(data, 2, nameLen);
-                        }
-                    }
-                    
-                    logger.info("BLE状态响应 - 连接: {}, 设备名: {}", bleConnected, deviceName.isEmpty() ? "(empty)" : deviceName);
-                    
-                    boolean wasConnected = cachedStatus.isConnected();
-                    boolean usbConnected = isUsbConnected();
-                    boolean bridgeWasConnected = bridgeBleConnected;
-                    if (bridgeWasConnected != bleConnected) {
-                        com.example.ahakey.diagnostics.ConnectionLog.event(bleConnected ? com.example.ahakey.diagnostics.ConnectionLog.Level.INFO : com.example.ahakey.diagnostics.ConnectionLog.Level.WARN, bleConnected
-                            ? "BLE 드라이버가 키보드와 블루투스로 연결됐다고 알렸어요" + (deviceName.isEmpty() ? "." : ": " + deviceName)
-                            : "BLE 드라이버가 키보드와 블루투스 연결이 끊겼다고 알렸어요.");
-                    }
-                    bridgeBleConnected = bleConnected;
-                    bridgeDeviceName = bleConnected ? deviceName : "";
-                    if (!bleConnected || !bridgeWasConnected) {
-                        // A new bridge session must prove readiness again. Never
-                        // reuse the previous keyboard session's firmware flags.
-                        invalidateApprovalState();
-                        cachedStatus.setConnectionReadinessKnown(false);
-                        cachedStatus.setBleLinkConnected(false);
-                        cachedStatus.setHidInputReady(false);
-                    }
-                    boolean firmwareStatusFresh = bleConnected
-                        && lastStatusUpdateTime > 0
-                        && System.currentTimeMillis() - lastStatusUpdateTime <= 5_000
-                        && isDeviceReadyForUi(false, cachedStatus);
-                    cachedStatus.setConnected(
-                        (usbConnected && isDeviceReadyForUi(true, cachedStatus))
-                            || firmwareStatusFresh
-                    );
-                    cachedStatus.setDeviceName(usbConnected
-                        ? "AhaKey USB"
-                        : (firmwareStatusFresh
-                            ? (deviceName.isBlank() ? "AhaKey BLE" : deviceName)
-                            : ""));
-                    cachedStatus.setTransport(usbConnected
-                        ? "USB" : (firmwareStatusFresh ? "BLE" : "NONE"));
-                    if (!usbConnected && !bleConnected) {
-                        cachedStatus.setBatteryLevel(-1);
-                    }
-                    
-                    // 如果是从断开变为连接，通知回调
-                    if (cachedStatus.isConnected() && !wasConnected) {
-                        callback.onConnected();
-                    }
-                    
-                    // 如果是从连接变为断开，更新状态并唤醒等待线程
-                    if (!cachedStatus.isConnected() && wasConnected) {
-                        responseLock.lock();
-                        try {
-                            responseReady.signalAll();
-                        } finally {
-                            responseLock.unlock();
-                        }
-                    }
-                    
-                    callback.onStatusReceived(cachedStatus);
-                }
-            }
             default -> {
             }
         }
@@ -1918,14 +1934,14 @@ public class BleManager {
                 // Keep the most recent battery percentage learned over BLE.
                 status.setBatteryLevel(cachedStatus.getBatteryLevel());
             } else {
-                boolean ready = bridgeBleConnected && isDeviceReadyForUi(false, status);
+                boolean ready = bleLinkConnected && isDeviceReadyForUi(false, status);
                 status.setTransport(ready ? "BLE" : "NONE");
                 status.setDeviceName(ready
-                    ? (bridgeDeviceName.isBlank() ? "AhaKey BLE" : bridgeDeviceName)
+                    ? (bleDeviceName.isBlank() ? "AhaKey BLE" : bleDeviceName)
                     : "");
             }
             status.setConnected(isDeviceReadyForUi(isUsbConnected(), status)
-                && (isUsbConnected() || bridgeBleConnected));
+                && (isUsbConnected() || bleLinkConnected));
             cachedStatus = status;
             lastStatusUpdateTime = System.currentTimeMillis();
             lastStatusUpdateNanos = receivedAtNanos;
@@ -2004,16 +2020,4 @@ public class BleManager {
         return sb.toString();
     }
 
-    private static boolean readFully(InputStream in, byte[] buf, int len) throws IOException {
-        int read = 0;
-        while (read < len) {
-            int n = in.read(buf, read, len - read);
-            if (n < 0) {
-                return false;
-            }
-            read += n;
-        }
-        return true;
-    }
 }
-

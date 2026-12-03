@@ -4,7 +4,6 @@ import static com.example.ahakey.util.LanguageManager.localize;
 
 import com.example.ahakey.app.StudioController;
 import com.example.ahakey.app.ApplicationLifecycle;
-import com.example.ahakey.service.BleBridgeProcessOwner;
 import com.example.ahakey.platform.windows.WindowsVoiceRelayService;
 import com.example.ahakey.platform.windows.WindowsVoiceTyping;
 import com.example.ahakey.platform.voice.VoiceButtonEvent;
@@ -14,6 +13,7 @@ import com.example.ahakey.platform.voice.VoiceAction;
 import com.example.ahakey.service.VoiceInputManager;
 import com.example.ahakey.util.LanguageManager;
 import com.example.ahakey.view.CanvasPane;
+import com.example.ahakey.view.ConnectionProblemPresenter;
 import com.example.ahakey.view.InspectorPane;
 import com.example.ahakey.view.StatusBar;
 import com.example.ahakey.view.TopBar;
@@ -247,6 +247,18 @@ public class App extends Application {
 
         // 8. 显示窗口
         primaryStage.show();
+
+        // 9. Connect to the keyboard. Problems, the keyboard chooser and the
+        // old-driver question open as windows over the main window.
+        ConnectionProblemPresenter connectionPresenter =
+            new ConnectionProblemPresenter(controller, primaryStage);
+        topBar.setConnectionProblemPresenter(connectionPresenter);
+        controller.setConnectionUi(connectionPresenter);
+        controller.startAutoConnect();
+        if (!controller.isKimiBridgeRunning()) {
+            controller.getStudioState().syncStatusProperty().set(
+                LanguageManager.getInstance().getString("connection-problem.port-9000-busy.title"));
+        }
         
         // 10. 设置窗口关闭时的逻辑：最小化到系统托盘
         // 类比于 Web 中的 beforeunload 事件
@@ -399,8 +411,6 @@ public class App extends Application {
             if (controller != null) {
                 controller.shutdown();
             }
-            
-            BleBridgeProcessOwner.stopOwned();
         } catch (Exception e) {
             logger.warn("Application shutdown cleanup failed: {}", e.getMessage());
         } finally {
